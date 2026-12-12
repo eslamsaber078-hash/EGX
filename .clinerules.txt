@@ -1,0 +1,51 @@
+# EGX Intelligence - Cline Rules
+
+## Project
+- Backend: FastAPI, SQLAlchemy, Pandas, NumPy.
+- Frontend: Flutter Web, Material 3, Provider.
+- Database: PostgreSQL.
+- Language: Egyptian Arabic.
+
+## Token Efficiency
+- Inspect only files relevant to the current task.
+- Never scan the entire project automatically.
+- Never read more than 5 files in one inspection step unless explicitly authorized.
+- Read only the necessary sections of large files.
+- Do not read generated or dependency directories:
+  - .venv
+  - .dart_tool
+  - build
+  - node_modules
+  - __pycache__
+  - .git
+  - pgdata
+  - logs
+  - .startup_manager
+- Do not read database dumps, backups, binary files, or large datasets.
+- Avoid repeating file contents already inspected.
+- Summarize findings concisely.
+
+## Safety
+- Reading project files is allowed when relevant to the task.
+- Never modify files without explicit approval.
+- Never run terminal commands without explicit approval.
+- Never run database queries or migrations without explicit approval.
+- Never modify .env, credentials, API keys, or database contents.
+- Never change LIVE/DEMO configuration.
+- Never switch the market data provider.
+- Never execute trades or connect to a broker.
+
+## Workflow
+1. Understand the requested task.
+2. Identify the minimum relevant files.
+3. Explain the intended changes.
+4. Wait for approval before modifications.
+5. Make minimal targeted changes.
+6. Report changed files and test results.
+
+## Project Integrity
+- Preserve the existing architecture.
+- Do not invent APIs or market data sources.
+- Never use unofficial market-data scraping.
+- Keep the platform in LIVE mode.
+- Communicate in Egyptian Arabic.

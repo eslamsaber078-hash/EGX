@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <!--
+    If you are serving your web app in a path other than the root, change the
+    href value below to reflect the base path you are serving from.
+
+    The path provided below has to start and end with a slash "/" in order for
+    it to work correctly.
+
+    For more details:
+    * https://developer.mozilla.org/en-US/docs/Web/HTML/Element/base
+
+    This is a placeholder for base href that will be replaced by the value of
+    the `--base-href` argument provided to `flutter build`.
+  -->
+  <base href="$FLUTTER_BASE_HREF">
+
+  <meta charset="UTF-8">
+  <meta content="IE=Edge" http-equiv="X-UA-Compatible">
+  <meta name="description" content="EGX Intelligence - ذكاء البورصة المصرية">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <!-- iOS meta tags & icons -->
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="egx_intelligence">
+  <link rel="apple-touch-icon" href="icons/Icon-192.png">
+
+  <!-- Favicon -->
+  <link rel="icon" type="image/png" href="favicon.png"/>
+
+  <!--
+    NOTE: this title intentionally differs from the MaterialApp title. The
+    startup loader and the launcher's readiness probe both use the change of
+    document.title as one of the signals that Flutter has actually built its
+    first frame (MaterialApp.title updates it during the first build).
+  -->
+  <title>egx_intelligence</title>
+  <link rel="manifest" href="manifest.json">
+
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: #0b1220;
+    }
+
+    /* Startup surface: covers the page until Flutter paints its first frame,
+       so a slow load never shows a blank white page. */
+    #egx-boot {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483647;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      background: radial-gradient(1200px 600px at 50% 0%, #16233c 0%, #0b1220 55%, #070d18 100%);
+      color: #e8eefc;
+      font-family: "Tajawal", "Segoe UI", Tahoma, Arial, sans-serif;
+      text-align: center;
+      transition: opacity 240ms ease;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+
+    #egx-boot.egx-hide { opacity: 0; }
+
+    #egx-boot .egx-mark {
+      width: 64px;
+      height: 64px;
+      border-radius: 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 1px;
+      color: #0b1220;
+      background: linear-gradient(135deg, #f5c451, #e0a92e);
+      box-shadow: 0 10px 30px rgba(224, 169, 46, 0.25);
+    }
+
+    #egx-boot .egx-title {
+      font-size: 22px;
+      font-weight: 700;
+      margin-top: 4px;
+    }
+
+    #egx-boot .egx-sub {
+      font-size: 12px;
+      letter-spacing: 2px;
+      color: #8fa3c8;
+      text-transform: uppercase;
+    }
+
+    #egx-boot .egx-spinner {
+      width: 34px;
+      height: 34px;
+      margin-top: 10px;
+      border-radius: 50%;
+      border: 3px solid rgba(143, 163, 200, 0.25);
+      border-top-color: #f5c451;
+      animation: egx-spin 900ms linear infinite;
+    }
+
+    @keyframes egx-spin { to { transform: rotate(360deg); } }
+
+    #egx-boot-msg {
+      font-size: 14px;
+      color: #c9d6ef;
+      min-height: 20px;
+    }
+
+    #egx-boot-hint {
+      font-size: 12px;
+      color: #8fa3c8;
+      max-width: 420px;
+      line-height: 1.7;
+    }
+
+    #egx-boot-retry {
+      margin-top: 6px;
+      padding: 9px 22px;
+      border: 1px solid rgba(245, 196, 81, 0.55);
+      border-radius: 10px;
+      background: rgba(245, 196, 81, 0.12);
+      color: #f5c451;
+      font-family: inherit;
+      font-size: 14px;
+      cursor: pointer;
+    }
+
+    #egx-boot-retry:hover { background: rgba(245, 196, 81, 0.2); }
+
+    @media (prefers-reduced-motion: reduce) {
+      #egx-boot .egx-spinner { animation-duration: 2s; }
+      #egx-boot { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <div id="egx-boot" role="status" aria-live="polite">
+    <div class="egx-mark">EGX</div>
+    <div class="egx-title">ذكاء البورصة المصرية</div>
+    <div class="egx-sub">EGX Intelligence</div>
+    <div class="egx-spinner" aria-hidden="true"></div>
+    <div id="egx-boot-msg">جارٍ تحميل التطبيق…</div>
+    <div id="egx-boot-hint" hidden>
+      أول تشغيل بعد تحديث الواجهة قد يستغرق وقتًا أطول قليلًا. لا حاجة لتحديث الصفحة.
+    </div>
+    <button id="egx-boot-retry" type="button" hidden onclick="location.reload()">إعادة المحاولة</button>
+  </div>
+
+  <script src="flutter_bootstrap.js" async></script>
+
+  <script>
+    (function () {
+      "use strict";
+
+      // Older PWA builds may have registered a service worker that keeps
+      // serving a stale main.dart.js. Retire it for this origin.
+      try {
+        if ("serviceWorker" in navigator) {
+          navigator.serviceWorker.getRegistrations().then(function (regs) {
+            regs.forEach(function (reg) {
+              if (reg && reg.active && /flutter_service_worker/.test(reg.active.scriptURL || "")) {
+                reg.unregister();
+              }
+            });
+          }).catch(function () {});
+        }
+      } catch (e) { /* ignore */ }
+
+      var boot = document.getElementById("egx-boot");
+      var msg = document.getElementById("egx-boot-msg");
+      var hint = document.getElementById("egx-boot-hint");
+      var retry = document.getElementById("egx-boot-retry");
+      var startedAt = Date.now();
+      var finished = false;
+      var paintFrames = 0;
+
+      function flutterPainted() {
+        var view = document.querySelector("flutter-view");
+        var pane = view && view.querySelector("flt-glass-pane");
+        var root = pane && pane.shadowRoot;
+        var canvas = root && root.querySelector("flt-canvas-container > canvas, canvas");
+        if (!canvas || canvas.width === 0 || canvas.height === 0) return false;
+        // MaterialApp.title is applied during the first widget build. The
+        // bootstrap title is intentionally different.
+        return document.title !== "egx_intelligence";
+      }
+
+      function finish() {
+        if (finished || !boot) return;
+        finished = true;
+        window.__egxBootDone = true;
+        boot.classList.add("egx-hide");
+        var remove = function () {
+          if (boot && boot.parentNode) boot.parentNode.removeChild(boot);
+        };
+        // Background tabs throttle timers; remove on transition end as well so
+        // an invisible overlay never lingers in the DOM.
+        boot.addEventListener("transitionend", remove, { once: true });
+        setTimeout(remove, 300);
+        setTimeout(remove, 1200);
+      }
+
+      function tick() {
+        if (finished) return;
+        var elapsedSec = (Date.now() - startedAt) / 1000;
+
+        if (flutterPainted()) {
+          // Wait for the first Flutter frame before uncovering it. rAF can be
+          // throttled in background tabs, so fall back to a short timer.
+          var settled = false;
+          var reveal = function () {
+            if (settled) return;
+            settled = true;
+            finish();
+          };
+          window.requestAnimationFrame(function () {
+            window.requestAnimationFrame(reveal);
+          });
+          window.setTimeout(reveal, 250);
+          return;
+        }
+
+        if (elapsedSec >= 12 && elapsedSec < 45) {
+          msg.textContent = "جارٍ تجهيز الواجهة…";
+        } else if (elapsedSec >= 45 && elapsedSec < 90) {
+          msg.textContent = "ما زال التحميل جاريًا…";
+          hint.hidden = false;
+        } else if (elapsedSec >= 90) {
+          msg.textContent = "تعذّر تحميل التطبيق. تأكد من أن الخدمات تعمل ثم أعد المحاولة.";
+          hint.hidden = false;
+          retry.hidden = false;
+        }
+
+        window.setTimeout(tick, 250);
+      }
+
+      tick();
+    })();
+  </script>
+</body>
+</html>
