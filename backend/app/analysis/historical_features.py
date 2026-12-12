@@ -82,6 +82,11 @@ def _return_pct_series(close: pd.Series, periods: int) -> pd.Series:
     return ((close / base - 1.0) * 100.0).where(base > 0)
 
 
+def _pct_change(close: pd.Series, periods: int = 1) -> pd.Series:
+    """Compute percentage change with explicit fill_method=None to avoid implicit forward fill."""
+    return close.pct_change(periods=periods, fill_method=None) * 100.0
+
+
 def _rolling_drawdown_series(close: pd.Series) -> pd.Series:
     """Compute rolling drawdown from cumulative maximum (vectorized)."""
     peak = close.cummax()
@@ -136,6 +141,17 @@ def compute_historical_features(
     # Get or compute quality assessment
     if quality_result is None:
         quality_result = assess_historical_quality(df, calendar_lookup=calendar_lookup, symbol=symbol)
+    else:
+        # Validate supplied quality_result against input
+        if len(quality_result.rows) != len(df):
+            raise ValueError(f"quality_result row count ({len(quality_result.rows)}) does not match input df ({len(df)})")
+        # Validate dates match
+        for i, (q_row, d_row) in enumerate(zip(quality_result.rows, df.itertuples())):
+            if pd.Timestamp(q_row.date) != pd.Timestamp(d_row.date):
+                raise ValueError(f"quality_result date mismatch at row {i}: {q_row.date} vs {d_row.date}")
+        # Validate symbol if provided
+        if symbol and quality_result.summary.get("symbol") and quality_result.summary["symbol"] != symbol:
+            raise ValueError(f"quality_result symbol ({quality_result.summary['symbol']}) does not match input ({symbol})")
 
     n = len(df)
     if n == 0:
@@ -197,12 +213,12 @@ def compute_historical_features(
     atr14 = atr(ind, 14)
     atr_pct = (atr14 / close * 100.0).where(close > 0)
 
-    # Rolling volatility (20-period std of returns)
-    ret_1d = close.pct_change()
+    # Rolling volatility (20-period std of returns) - use explicit fill_method=None
+    ret_1d = _pct_change(close, 1) / 100.0  # pct_change returns percentage, we need decimal
     rolling_vol_20 = ret_1d.rolling(window=20, min_periods=20).std(ddof=0) * 100.0
 
     # Bollinger Band position and width (20, 2)
-    bb_mid, bb_upper, bb_lower = bollinger(close, 20, 2)
+    bb_lower, bb_mid, bb_upper = bollinger(close, 20, 2)
     bb_width_pct = ((bb_upper - bb_lower) / bb_mid * 100.0).where(bb_mid > 0)
     bb_position = ((close - bb_lower) / (bb_upper - bb_lower)).where(bb_upper != bb_lower)
 
@@ -212,9 +228,26 @@ def compute_historical_features(
     # Distance from rolling highs/lows (60-period)
     dist_from_high_60, dist_from_low_60 = _distance_from_high_low_series(close, high, low, 60)
 
-    # Suspect and jump masks from indicators (causal)
+    # Support and resistance (60-period) - EXCLUDE suspicious highs/lows
+    # This prevents invalid observations from contaminating support/resistance
     suspect_mask = ind["suspect"].astype(bool)
+    clean_high = high.where(~suspect_mask)
+    clean_low = low.where(~suspect_mask)
+    high_60 = clean_high.rolling(window=60, min_periods=20).max()
+    low_60 = clean_low.rolling(window=60, min_periods=20).min()
+
+    # Support/resistance distances (normalized)
+    dist_from_resistance = ((close / high_60 - 1.0) * 100.0).where(high_60 > 0)
+    dist_from_support = ((close / low_60 - 1.0) * 100.0).where(low_60 > 0)
+
+    # Jump mask
     jump_mask = suspect_close_jumps(ind, suspect_mask)
+
+    # Rolling counts for quality context (vectorized)
+    suspect_rolling_60 = suspect_mask.rolling(window=60, min_periods=1).sum()
+    suspect_rolling_15 = suspect_mask.rolling(window=15, min_periods=1).sum()
+    jump_rolling_20 = jump_mask.rolling(window=20, min_periods=1).sum()
+    jump_rolling_60 = jump_mask.rolling(window=60, min_periods=1).sum()
 
     # Rolling counts for quality context (vectorized)
     suspect_rolling_60 = suspect_mask.rolling(window=60, min_periods=1).sum()
@@ -258,6 +291,8 @@ def compute_historical_features(
             "drawdown": _num(drawdown.iloc[i]),
             "dist_from_high_60": _num(dist_from_high_60.iloc[i]),
             "dist_from_low_60": _num(dist_from_low_60.iloc[i]),
+            "dist_from_resistance": _num(dist_from_resistance.iloc[i]),
+            "dist_from_support": _num(dist_from_support.iloc[i]),
         }
 
         # Determine per-feature quality
@@ -301,7 +336,8 @@ def compute_historical_features(
 
             if ohlc_atr_elig == "INELIGIBLE":
                 for name in ("atr14", "atr_pct", "rolling_vol_20", "bb_width_pct", "bb_position",
-                             "drawdown", "dist_from_high_60", "dist_from_low_60"):
+                             "drawdown", "dist_from_high_60", "dist_from_low_60",
+                             "dist_from_resistance", "dist_from_support"):
                     quality[name] = FeatureQuality.INELIGIBLE
 
         # Eligibility summary
@@ -312,7 +348,12 @@ def compute_historical_features(
             "execution_label": quality_result.masks.execution_label[i].value,
         }
 
-        # Exclusion reasons
+        # Propagate all relevant eligibility reason codes from historical_quality
+        # Map quality_result masks to feature exclusion reasons
+        price_return_reasons = quality_result.masks.price_return_reasons[i] if hasattr(quality_result.masks, "price_return_reasons") else []
+        ohlc_atr_reasons = quality_result.masks.ohlc_atr_reasons[i] if hasattr(quality_result.masks, "ohlc_atr_reasons") else []
+
+        # Exclusion reasons from quality_result
         exclusion_reasons = []
         if not has_warmup:
             exclusion_reasons.append(f"warmup_bars_{i+1}_of_{MIN_WARMUP_BARS}")
@@ -335,6 +376,13 @@ def compute_historical_features(
             exclusion_reasons.append("provider_outage")
         if rq.adjustment_status == "LEGACY_ADJUSTED":
             exclusion_reasons.append("legacy_adjusted")
+        # Propagate additional quality_result reasons
+        for reason in price_return_reasons:
+            if reason not in exclusion_reasons:
+                exclusion_reasons.append(reason)
+        for reason in ohlc_atr_reasons:
+            if reason not in exclusion_reasons:
+                exclusion_reasons.append(reason)
 
         rows.append(RowFeatures(
             index=i,

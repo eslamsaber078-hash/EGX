@@ -1,6 +1,7 @@
 """Tests for historical_quality module (Phase 1.1-C2)."""
 from __future__ import annotations
 
+import math
 import pandas as pd
 import pytest
 
@@ -40,6 +41,29 @@ def _base_frame(n: int = 10, start: str = "2026-01-01", base_price: float = 100.
             "volume": 1000,
             "adjustment_status": "ADJUSTED",
             "volume_basis": "SHARES",
+            "raw_open": base_price,
+            "raw_high": base_price + 1.0,
+            "raw_low": base_price - 1.0,
+            "raw_close": base_price,
+            "adj_factor": 1.0,
+        })
+    return pd.DataFrame(rows)
+
+
+def _base_frame_minimal(n: int = 10, start: str = "2026-01-01", base_price: float = 100.0) -> pd.DataFrame:
+    """Create a clean chronological OHLCV frame without raw prices."""
+    rows = []
+    for i in range(n):
+        d = pd.Timestamp(start) + pd.Timedelta(days=i)
+        rows.append({
+            "date": d,
+            "open": base_price,
+            "high": base_price + 1.0,
+            "low": base_price - 1.0,
+            "close": base_price,
+            "volume": 1000,
+            "adjustment_status": "ADJUSTED",
+            "volume_basis": "SHARES",
         })
     return pd.DataFrame(rows)
 
@@ -53,12 +77,13 @@ def _frame_with_provenance(
     volumes: list[int],
     adj_status: list[str] | None = None,
     vol_basis: list[str] | None = None,
+    include_raw: bool = False,
 ) -> pd.DataFrame:
     """Build frame with custom values and optional provenance."""
     n = len(dates)
     rows = []
     for i in range(n):
-        rows.append({
+        row = {
             "date": pd.Timestamp(dates[i]),
             "open": opens[i],
             "high": highs[i],
@@ -67,7 +92,14 @@ def _frame_with_provenance(
             "volume": volumes[i],
             "adjustment_status": adj_status[i] if adj_status else "ADJUSTED",
             "volume_basis": vol_basis[i] if vol_basis else "SHARES",
-        })
+        }
+        if include_raw:
+            row["raw_open"] = opens[i]
+            row["raw_high"] = highs[i]
+            row["raw_low"] = lows[i]
+            row["raw_close"] = closes[i]
+            row["adj_factor"] = 1.0
+        rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -98,6 +130,12 @@ def test_valid_chronological_data():
         mask = getattr(result.masks, mask_name)
         assert all(e == Eligibility.ELIGIBLE for e in mask), f"{mask_name} not all ELIGIBLE"
 
+    # Summary eligibility distribution should count actual masks
+    assert result.summary["eligibility_distribution"]["price_return"]["ELIGIBLE"] == 20
+    assert result.summary["eligibility_distribution"]["ohlc_atr"]["ELIGIBLE"] == 20
+    assert result.summary["eligibility_distribution"]["volume_screen"]["ELIGIBLE"] == 20
+    assert result.summary["eligibility_distribution"]["execution_label"]["ELIGIBLE"] == 20
+
 
 # ============================================================================
 # 2. Invalid OHLC
@@ -110,6 +148,7 @@ def test_invalid_ohlc_rejected():
         lows=[98, 98, 98],
         closes=[101, 101, 101],
         volumes=[1000, 1000, 1000],
+        include_raw=True,
     )
     calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
 
@@ -438,9 +477,9 @@ def test_legacy_adjusted_not_execution_grade():
 
     result = assess_historical_quality(df, calendar_lookup=calendar)
 
-    # Row 1: LEGACY_ADJUSTED -> execution INELIGIBLE
+    # Row 1: LEGACY_ADJUSTED -> execution INELIGIBLE (fail closed)
     assert result.masks.execution_label[1] == Eligibility.INELIGIBLE
-    assert "legacy_adjusted_no_raw_prices" in result.masks.execution_label_reasons[1]
+    assert "legacy_adjusted_no_raw_prices_or_adj_factor" in result.masks.execution_label_reasons[1]
 
     # But price_return may be ELIGIBLE if clean
     assert result.masks.price_return[1] == Eligibility.ELIGIBLE
@@ -458,19 +497,23 @@ def test_rolling_window_degrades_eligibility():
         lows=[99.0]*24,
         closes=[100.0]*24,
         volumes=[1000.0]*24,
+        include_raw=True,
     )
-    # Make row 5 suspect (corporate action signature)
-    df.loc[5, "open"] = 3.7
-    df.loc[5, "high"] = 0.6663
-    df.loc[5, "low"] = 0.6663
-    df.loc[5, "close"] = 0.6663
+    # Make row 5 suspect (corporate action signature - suspect RANGE, not envelope)
+    # Use range > 40% and gap > 10% but not envelope violation
+    df.loc[5, "open"] = 100.0
+    df.loc[5, "high"] = 160.0  # 60% range
+    df.loc[5, "low"] = 40.0
+    df.loc[5, "close"] = 150.0  # 50% gap from open
 
     calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
 
     result = assess_historical_quality(df, calendar_lookup=calendar)
 
-    # Row 5 is suspect
+    # Row 5 is suspect (SUSPECT_RANGE, not SUSPECT_ENVELOPE)
     assert result.rows[5].is_suspect is True
+    assert QualityFlag.SUSPECT_RANGE in result.rows[5].flags
+    assert QualityFlag.SUSPECT_ENVELOPE not in result.rows[5].flags
 
     # Rows 6-10 (within 60 window) should have DEGRADED price_return and ohlc_atr
     for i in range(6, 11):
@@ -486,6 +529,334 @@ def test_missing_columns_raises():
     df = pd.DataFrame({"date": ["2026-01-01"], "open": [100]})
     with pytest.raises(ValueError, match="Missing required columns"):
         assess_historical_quality(df)
+
+
+# ============================================================================
+# 15. NaT dates validation
+# ============================================================================
+def test_nat_dates_raises():
+    df = _base_frame_minimal(5)
+    df.loc[2, "date"] = pd.NaT
+    with pytest.raises(ValueError, match="NaT dates"):
+        assess_historical_quality(df)
+
+
+# ============================================================================
+# 16. Non-finite prices validation
+# ============================================================================
+def test_non_finite_price_flagged():
+    df = _base_frame_minimal(5)
+    df.loc[2, "open"] = math.nan
+    calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    assert result.rows[2].is_invalid_ohlc is True
+    assert QualityFlag.INVALID_OHLC in result.rows[2].flags
+    assert result.masks.price_return[2] == Eligibility.INELIGIBLE
+
+
+def test_negative_volume_flagged():
+    df = _base_frame_minimal(5)
+    df.loc[2, "volume"] = -100
+    calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    assert QualityFlag.NEGATIVE_VOLUME in result.rows[2].flags
+    assert result.masks.volume_screen[2] == Eligibility.INELIGIBLE
+    assert result.masks.execution_label[2] == Eligibility.INELIGIBLE
+
+
+# ============================================================================
+# 17. Missing provenance validation
+# ============================================================================
+def test_missing_provenance_flagged():
+    df = pd.DataFrame({
+        "date": pd.date_range("2026-01-01", periods=3),
+        "open": [100, 100, 100],
+        "high": [101, 101, 101],
+        "low": [99, 99, 99],
+        "close": [100, 100, 100],
+        "volume": [1000, 1000, 1000],
+        # Missing adjustment_status and volume_basis
+    })
+    calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    assert QualityFlag.MISSING_PROVENANCE in result.rows[1].flags
+    assert result.masks.execution_label[1] == Eligibility.INELIGIBLE
+
+
+# ============================================================================
+# 18. Invalid calendar statuses
+# ============================================================================
+def test_invalid_calendar_status_raises():
+    df = _base_frame_minimal(3)
+    calendar = {pd.Timestamp("2026-01-01"): "INVALID_STATUS"}
+    with pytest.raises(ValueError, match="Invalid calendar status"):
+        assess_historical_quality(df, calendar_lookup=calendar)
+
+
+# ============================================================================
+# 19. Missing official trading sessions between observed dates
+# ============================================================================
+def test_missing_official_session_detected():
+    """Gap > 1 business day without calendar explanation should flag MISSING_OFFICIAL_SESSION."""
+    df = _base_frame_minimal(5)
+    # Normal calendar for first 3 days, then gap (Jan 4-5 is weekend, Jan 6 is Monday)
+    # If we skip Jan 6 (Monday), that's a missing official session
+    df = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02", "2026-01-05", "2026-01-07"],  # Skip Jan 6 (Tue)
+        opens=[100, 100, 100, 100],
+        highs=[101, 101, 101, 101],
+        lows=[99, 99, 99, 99],
+        closes=[100, 100, 100, 100],
+        volumes=[1000, 1000, 1000, 1000],
+        adj_status=["ADJUSTED"]*4,
+        vol_basis=["SHARES"]*4,
+    )
+    calendar = {
+        pd.Timestamp("2026-01-01"): CAL["SESSION"],  # Thu
+        pd.Timestamp("2026-01-02"): CAL["SESSION"],  # Fri
+        pd.Timestamp("2026-01-05"): CAL["SESSION"],  # Mon
+        pd.Timestamp("2026-01-06"): CAL["SESSION"],  # Tue - but missing from data!
+        pd.Timestamp("2026-01-07"): CAL["SESSION"],  # Wed
+    }
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    # Row 3 (Jan 7) should have MISSING_OFFICIAL_SESSION flag
+    assert QualityFlag.MISSING_OFFICIAL_SESSION in result.rows[3].flags
+    assert result.rows[3].has_missing_session is True
+    assert result.masks.execution_label[3] == Eligibility.INELIGIBLE
+    assert "missing_official_session_between_observed_dates" in result.masks.execution_label_reasons[3]
+
+
+def test_gap_explained_by_holiday_not_missing():
+    """Gap explained by verified holiday should NOT flag missing session."""
+    df = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02", "2026-01-05"],  # Skip Jan 6 (holiday)
+        opens=[100, 100, 100],
+        highs=[101, 101, 101],
+        lows=[99, 99, 99],
+        closes=[100, 100, 100],
+        volumes=[1000, 1000, 1000],
+        adj_status=["ADJUSTED"]*3,
+        vol_basis=["SHARES"]*3,
+    )
+    calendar = {
+        pd.Timestamp("2026-01-01"): CAL["SESSION"],
+        pd.Timestamp("2026-01-02"): CAL["SESSION"],
+        pd.Timestamp("2026-01-03"): CAL["HOLIDAY"],  # Explains the gap
+        pd.Timestamp("2026-01-04"): CAL["HOLIDAY"],
+        pd.Timestamp("2026-01-05"): CAL["SESSION"],
+    }
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    # Row 2 (Jan 5) should NOT have MISSING_OFFICIAL_SESSION
+    assert QualityFlag.MISSING_OFFICIAL_SESSION not in result.rows[2].flags
+
+
+# ============================================================================
+# 20. Extreme close-to-close jumps independent of suspicious OHLC envelopes
+# ============================================================================
+def test_extreme_jump_independent_of_envelope():
+    """Extreme jump on clean bar should be flagged independently."""
+    # Clean bar with 60% jump (beyond EGX +50% limit) - open/close must be INSIDE high/low
+    # to NOT trigger suspect envelope. Use: open=155, high=165, low=150, close=160 (60% jump from 100)
+    df = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02", "2026-01-03"],
+        opens=[100, 155, 100],
+        highs=[101, 165, 101],
+        lows=[99, 150, 99],
+        closes=[100, 160, 100],
+        volumes=[1000, 1000, 1000],
+    )
+    result = assess_historical_quality(df)
+    # Row 1: 60% jump on clean bar (open/close inside high/low so no suspect envelope)
+    assert abs(result.rows[1].extreme_jump_pct - 60.0) < 0.01
+    assert result.rows[1].is_abnormal_jump is True  # extreme jump sets is_abnormal_jump
+    assert QualityFlag.ABNORMAL_JUMP in result.rows[1].flags
+    # OHLC/ATR should be INELIGIBLE due to extreme jump
+    assert result.masks.ohlc_atr[1] == Eligibility.INELIGIBLE
+    assert "extreme_close_jump_independent_of_envelope" in result.masks.ohlc_atr_reasons[1]
+
+
+def test_extreme_negative_jump_independent_of_envelope():
+    """Extreme negative jump (< -70%) on clean bar should be flagged."""
+    # Clean bar with -80% jump - open/close inside high/low
+    df = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02", "2026-01-03"],
+        opens=[100, 21, 100],
+        highs=[101, 22, 101],
+        lows=[99, 18, 99],
+        closes=[100, 20, 100],  # -80% jump
+        volumes=[1000, 1000, 1000],
+    )
+    result = assess_historical_quality(df)
+    assert abs(result.rows[1].extreme_jump_pct - (-80.0)) < 0.01
+    assert result.rows[1].is_abnormal_jump is True
+    assert QualityFlag.ABNORMAL_JUMP in result.rows[1].flags
+    assert result.masks.ohlc_atr[1] == Eligibility.INELIGIBLE
+
+
+def test_genuine_limit_move_not_extreme():
+    """EGX +50% limit move should NOT be flagged as extreme."""
+    # Clean bar with genuine +50% move - open/close inside high/low
+    df = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02", "2026-01-03"],
+        opens=[100, 145, 100],
+        highs=[101, 152, 101],
+        lows=[99, 148, 99],
+        closes=[100, 150, 100],  # Exactly +50%
+        volumes=[1000, 1000, 1000],
+    )
+    result = assess_historical_quality(df)
+    assert abs(result.rows[1].extreme_jump_pct - 50.0) < 0.01
+    assert result.rows[1].is_abnormal_jump is False  # 50% is exactly at limit
+    assert QualityFlag.ABNORMAL_JUMP not in result.rows[1].flags
+    assert result.masks.ohlc_atr[1] == Eligibility.ELIGIBLE
+
+
+# ============================================================================
+# 21. Propagate invalid historical observations into affected eligibility windows
+# ============================================================================
+def test_invalid_ohlc_propagates_in_window():
+    """Invalid OHLC should make subsequent rows INELIGIBLE for execution within 20-bar window."""
+    df = _base_frame_minimal(30)
+    df.loc[5, "high"] = 50  # Invalid: high < low
+    df.loc[5, "low"] = 100
+    calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    
+    # Row 5 is invalid
+    assert result.rows[5].is_invalid_ohlc is True
+    assert result.masks.execution_label[5] == Eligibility.INELIGIBLE
+    
+    # Rows 6-24 (within 20-bar window) should also be INELIGIBLE for execution
+    for i in range(6, 25):
+        assert result.masks.execution_label[i] == Eligibility.INELIGIBLE, f"Row {i} should be INELIGIBLE"
+        assert "invalid_ohlc_in_recent_window" in result.masks.execution_label_reasons[i]
+
+
+def test_suspect_propagates_in_window():
+    """Suspect bar should degrade subsequent rows within 60-bar window."""
+    df = _frame_with_provenance(
+        dates=[f"2026-01-{i:02d}" for i in range(1, 25)],
+        opens=[100.0]*24,
+        highs=[101.0]*24,
+        lows=[99.0]*24,
+        closes=[100.0]*24,
+        volumes=[1000.0]*24,
+        adj_status=["ADJUSTED"]*24,
+        vol_basis=["SHARES"]*24,
+        include_raw=True,
+    )
+    # Make row 5 suspect (SUSPECT_RANGE)
+    df.loc[5, "open"] = 100.0
+    df.loc[5, "high"] = 160.0  # 60% range
+    df.loc[5, "low"] = 40.0
+    df.loc[5, "close"] = 150.0  # 50% gap from open
+    calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    
+    # Row 5 is suspect RANGE
+    assert result.rows[5].is_suspect is True
+    assert QualityFlag.SUSPECT_RANGE in result.rows[5].flags
+    assert QualityFlag.SUSPECT_ENVELOPE not in result.rows[5].flags
+    
+    # Rows 6-10 within 60 window
+    for i in range(6, 11):
+        assert result.masks.price_return[i] == Eligibility.DEGRADED
+        assert result.masks.ohlc_atr[i] == Eligibility.DEGRADED
+        assert "suspect_bars_in_window" in result.masks.price_return_reasons[i]
+    
+    # Row 65 would be outside window - but we only have 24 rows
+
+
+# ============================================================================
+# 22. Summary eligibility distributions count actual masks
+# ============================================================================
+def test_summary_eligibility_counts_masks():
+    """Summary eligibility_distribution should count actual masks, not primary flags."""
+    df = _base_frame_minimal(10)
+    df.loc[5, "high"] = 50  # Invalid: high < low (also triggers suspect envelope due to large violation)
+    df.loc[5, "low"] = 100
+    calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    
+    # Invalid row (5) is INELIGIBLE; rows 6-9 have DEGRADED due to suspect bar in 60-bar window
+    # The invalid row also triggers SUSPECT_ENVELOPE because violation > 10%
+    assert result.summary["eligibility_distribution"]["price_return"]["INELIGIBLE"] == 1
+    assert result.summary["eligibility_distribution"]["ohlc_atr"]["INELIGIBLE"] == 1
+    assert result.summary["eligibility_distribution"]["price_return"]["DEGRADED"] == 4
+    assert result.summary["eligibility_distribution"]["ohlc_atr"]["DEGRADED"] == 4
+    assert result.summary["eligibility_distribution"]["price_return"]["ELIGIBLE"] == 5
+    assert result.summary["eligibility_distribution"]["ohlc_atr"]["ELIGIBLE"] == 5
+    
+    # Execution label has fail-closed: invalid row + window propagation (suspect + invalid_ohlc_in_recent_window)
+    # Row 5 invalid, rows 6-9 in 20-bar window = 5 INELIGIBLE minimum
+    assert result.summary["eligibility_distribution"]["execution_label"]["INELIGIBLE"] >= 5
+
+
+# ============================================================================
+# 23. Strengthened prefix invariance tests across all cutoffs, masks and reason codes
+# ============================================================================
+def test_prefix_invariance_all_masks():
+    """Quality decision for row i must not depend on rows > i for ALL masks."""
+    df = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05"],
+        opens=[100, 100, 3.7, 100, 100],
+        highs=[101, 101, 0.6663, 101, 101],
+        lows=[99, 99, 0.6663, 99, 99],
+        closes=[100, 100, 0.6663, 100, 100],
+        volumes=[1000, 1000, 1000, 1000, 1000],
+        adj_status=["ADJUSTED", "ADJUSTED", "LEGACY_ADJUSTED", "ADJUSTED", "ADJUSTED"],
+        vol_basis=["SHARES"]*5,
+    )
+    
+    result_full = assess_historical_quality(df)
+    
+    # Test prefix at each cutoff
+    for cutoff in [3, 4]:
+        df_prefix = df.iloc[:cutoff].copy()
+        result_prefix = assess_historical_quality(df_prefix)
+        
+        for i in range(cutoff):
+            # Flags
+            assert result_full.rows[i].flags == result_prefix.rows[i].flags, f"Row {i} flags differ at cutoff {cutoff}"
+            # All masks
+            assert result_full.masks.price_return[i] == result_prefix.masks.price_return[i], f"Row {i} price_return differs"
+            assert result_full.masks.ohlc_atr[i] == result_prefix.masks.ohlc_atr[i], f"Row {i} ohlc_atr differs"
+            assert result_full.masks.volume_screen[i] == result_prefix.masks.volume_screen[i], f"Row {i} volume_screen differs"
+            assert result_full.masks.execution_label[i] == result_prefix.masks.execution_label[i], f"Row {i} execution_label differs"
+            # Reason codes
+            assert result_full.masks.price_return_reasons[i] == result_prefix.masks.price_return_reasons[i], f"Row {i} price_return reasons differ"
+            assert result_full.masks.ohlc_atr_reasons[i] == result_prefix.masks.ohlc_atr_reasons[i], f"Row {i} ohlc_atr reasons differ"
+            assert result_full.masks.volume_screen_reasons[i] == result_prefix.masks.volume_screen_reasons[i], f"Row {i} volume_screen reasons differ"
+            assert result_full.masks.execution_label_reasons[i] == result_prefix.masks.execution_label_reasons[i], f"Row {i} execution_label reasons differ"
+
+
+def test_prefix_invariance_with_calendar():
+    """Prefix invariance with calendar lookup."""
+    df = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"],
+        opens=[100, 100, 100, 100],
+        highs=[101, 101, 101, 101],
+        lows=[99, 99, 99, 99],
+        closes=[100, 100, 100, 100],
+        volumes=[1000, 1000, 1000, 1000],
+        adj_status=["ADJUSTED"]*4,
+        vol_basis=["SHARES"]*4,
+    )
+    calendar = {
+        pd.Timestamp("2026-01-01"): CAL["SESSION"],
+        pd.Timestamp("2026-01-02"): CAL["HOLIDAY"],
+        pd.Timestamp("2026-01-03"): CAL["SESSION"],
+        pd.Timestamp("2026-01-04"): CAL["SESSION"],
+    }
+    
+    result_full = assess_historical_quality(df, calendar_lookup=calendar)
+    df_prefix = df.iloc[:3].copy()
+    calendar_prefix = {k: v for k, v in calendar.items() if k in df_prefix["date"].values}
+    result_prefix = assess_historical_quality(df_prefix, calendar_lookup=calendar_prefix)
+    
+    for i in range(3):
+        assert result_full.rows[i].flags == result_prefix.rows[i].flags
+        assert result_full.masks.execution_label[i] == result_prefix.masks.execution_label[i]
 
 
 if __name__ == "__main__":

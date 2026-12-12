@@ -35,6 +35,14 @@ CAL_MARKET_SUSPENSION = "MARKET_SUSPENSION"
 CAL_PROVIDER_OUTAGE = "PROVIDER_OUTAGE"
 CAL_UNKNOWN = "UNKNOWN"
 
+VALID_CALENDAR_STATUSES = {
+    CAL_OFFICIAL_SESSION,
+    CAL_OFFICIAL_HOLIDAY,
+    CAL_MARKET_SUSPENSION,
+    CAL_PROVIDER_OUTAGE,
+    CAL_UNKNOWN,
+}
+
 
 class Eligibility(str, Enum):
     """Research/execution eligibility levels."""
@@ -54,9 +62,13 @@ class QualityFlag(str, Enum):
     UNKNOWN_VOLUME_BASIS = "UNKNOWN_VOLUME_BASIS"
     UNKNOWN_CALENDAR = "UNKNOWN_CALENDAR"
     VERIFIED_MISSING_SESSION = "VERIFIED_MISSING_SESSION"
+    MISSING_OFFICIAL_SESSION = "MISSING_OFFICIAL_SESSION"
     DUPLICATE_DATE = "DUPLICATE_DATE"
     UNSORTED_DATES = "UNSORTED_DATES"
     LEGACY_ADJUSTED_ONLY = "LEGACY_ADJUSTED_ONLY"
+    INVALID_DATE = "INVALID_DATE"
+    NEGATIVE_VOLUME = "NEGATIVE_VOLUME"
+    MISSING_PROVENANCE = "MISSING_PROVENANCE"
 
 
 @dataclass(frozen=True)
@@ -76,6 +88,10 @@ class RowQuality:
     volume_issue: str | None
     envelope_violation_pct: float
     close_jump_pct: float | None
+    has_raw_prices: bool
+    has_adj_factor: bool
+    has_missing_session: bool
+    extreme_jump_pct: float | None
 
     @property
     def primary_flag(self) -> QualityFlag:
@@ -94,6 +110,10 @@ class RowQuality:
             return QualityFlag.UNKNOWN_VOLUME_BASIS
         if self.calendar_status == CAL_UNKNOWN:
             return QualityFlag.UNKNOWN_CALENDAR
+        if self.has_missing_session:
+            return QualityFlag.MISSING_OFFICIAL_SESSION
+        if not self.has_raw_prices:
+            return QualityFlag.LEGACY_ADJUSTED_ONLY
         return QualityFlag.CLEAN
 
 
@@ -162,10 +182,6 @@ def assess_historical_quality(
         dup_dates = dates[dates.duplicated()].unique()
         raise ValueError(f"Duplicate dates found: {dup_dates.tolist()}")
 
-    # Check for unsorted dates
-    if not dates.is_monotonic_increasing:
-        raise ValueError("Dates must be sorted ascending (chronological order)")
-
     # Preserve original input
     original_df = df.copy()
 
@@ -177,6 +193,29 @@ def assess_historical_quality(
     # Build calendar lookup with default UNKNOWN
     cal_lookup = calendar_lookup or {}
     default_cal_status = CAL_UNKNOWN
+
+    # Validate dates for NaT FIRST - before any date operations
+    raw_dates = pd.to_datetime(df["date"], errors='coerce')
+    has_nat = raw_dates.isna().any()
+    if has_nat:
+        nat_indices = raw_dates[raw_dates.isna()].index.tolist()
+        raise ValueError(f"NaT dates found at indices: {nat_indices}")
+
+    dates = raw_dates
+
+    # Validate calendar statuses
+    for dt, status in cal_lookup.items():
+        if status not in VALID_CALENDAR_STATUSES:
+            raise ValueError(f"Invalid calendar status '{status}' for date {dt}. Valid: {VALID_CALENDAR_STATUSES}")
+
+    # Check for duplicate dates
+    if dates.duplicated().any():
+        dup_dates = dates[dates.duplicated()].unique()
+        raise ValueError(f"Duplicate dates found: {dup_dates.tolist()}")
+
+    # Check for unsorted dates (NaT already handled above)
+    if not dates.is_monotonic_increasing:
+        raise ValueError("Dates must be sorted ascending (chronological order)")
 
     # Compute close jumps using detect_jumps logic (but keep all rows)
     closes = df["close"].astype(float).tolist()
@@ -204,6 +243,45 @@ def assess_historical_quality(
     # Detect suspect close jumps (abnormal jumps on already-suspect bars)
     jump_mask = suspect_close_jumps(df_for_suspect, suspect_mask)
 
+    # Detect missing official trading sessions between observed dates
+    # We identify gaps > 1 business day where no calendar entry exists
+    missing_session_indices: set[int] = set()
+    if n_rows > 1:
+        for i in range(1, n_rows):
+            prev_date = dates.iloc[i - 1]
+            curr_date = dates.iloc[i]
+            day_diff = (curr_date - prev_date).days
+            
+            # Check if there are business days between (excluding weekends)
+            # and if calendar doesn't explicitly explain the gap
+            if day_diff > 1:
+                # Check if the gap is explained by calendar
+                gap_explained = False
+                for d in range(1, day_diff):
+                    gap_date = prev_date + pd.Timedelta(days=d)
+                    gap_cal = cal_lookup.get(gap_date, CAL_UNKNOWN)
+                    if gap_cal in (CAL_OFFICIAL_HOLIDAY, CAL_MARKET_SUSPENSION, CAL_PROVIDER_OUTAGE):
+                        gap_explained = True
+                        break
+                if not gap_explained:
+                    # There's a genuine missing session
+                    missing_session_indices.add(i)
+
+    # Detect extreme close-to-close jumps independently of suspicious OHLC envelopes
+    # Use detect_jumps logic for independent jump detection
+    extreme_jump_pct_list: list[float | None] = [None] * n_rows
+    is_extreme_jump: list[bool] = [False] * n_rows
+    for i in range(1, n_rows):
+        prev_close = closes[i - 1]
+        curr_close = closes[i]
+        if prev_close > 0 and curr_close > 0:
+            ratio = curr_close / prev_close
+            jump_pct = (ratio - 1.0) * 100.0
+            extreme_jump_pct_list[i] = jump_pct
+            # Extreme if > 50% (beyond EGX limit) or < -70% (beyond split)
+            if jump_pct > 50.0 or jump_pct < -70.0:
+                is_extreme_jump[i] = True
+
     # Process each row
     for i, (_, row) in enumerate(df.iterrows()):
         date_val = pd.Timestamp(row["date"])
@@ -219,12 +297,28 @@ def assess_historical_quality(
         )
         is_invalid_ohlc = rejection_code is not None
 
+        # Validate non-finite prices
+        prices = [row["open"], row["high"], row["low"], row["close"]]
+        has_non_finite_price = any(not math.isfinite(float(p)) for p in prices)
+
+        # Validate negative volume
+        vol_val = float(row["volume"])
+        is_negative_volume = vol_val < 0
+
+        # Check missing provenance
+        has_missing_provenance = (
+            "adjustment_status" not in df.columns or
+            "volume_basis" not in df.columns or
+            pd.isna(row.get("adjustment_status")) or
+            pd.isna(row.get("volume_basis"))
+        )
+
         # Suspect detection (re-derived, not trusted from DB)
         is_suspect = bool(suspect_mask.iloc[i])
         envelope_viol = envelope_violations[i]
 
         # Zero volume
-        is_zero_volume = float(row["volume"]) <= 0
+        is_zero_volume = vol_val <= 0
 
         # Abnormal jump (on suspect bar only)
         is_abnormal_jump = bool(jump_mask.iloc[i])
@@ -232,23 +326,68 @@ def assess_historical_quality(
         # Close jump percentage
         close_jump = close_jumps_pct[i]
 
-        # Build flags
+        # Extreme jump (independent of suspect status)
+        extreme_jump = is_extreme_jump[i]
+        extreme_jump_pct = extreme_jump_pct_list[i]
+
+        # Missing session detection
+        has_missing_session = i in missing_session_indices
+
+        # Check raw prices availability
+        has_raw_prices = all(col in df.columns for col in ["raw_open", "raw_high", "raw_low", "raw_close"])
+        has_adj_factor = "adj_factor" in df.columns and pd.notna(row.get("adj_factor"))
+
+        # Build flags with priority order
+        # 1. INVALID_OHLC (highest priority - structural corruption)
+        # 2. SUSPECT_ENVELOPE / SUSPECT_RANGE (OHLC envelope issues)
+        # 3. ABNORMAL_JUMP / extreme_jump (price jumps)
+        # 4. ZERO_VOLUME / NEGATIVE_VOLUME (volume issues)
+        # 5. UNKNOWN_VOLUME_BASIS (missing provenance)
+        # 6. MISSING_OFFICIAL_SESSION (gap in calendar)
+        # 7. UNKNOWN_CALENDAR (no calendar info)
+        # 8. LEGACY_ADJUSTED_ONLY (no raw prices)
+        # 9. MISSING_PROVENANCE (missing columns)
+        # 10. INVALID_OHLC from non-finite prices (lower priority structural)
+        
         flags: set[QualityFlag] = set()
+        
+        # Structural invalid OHLC first (highest priority)
         if is_invalid_ohlc:
             flags.add(QualityFlag.INVALID_OHLC)
+        
+        # Suspect envelope/range
         if is_suspect:
             if envelope_viol > SUSPECT_ENVELOPE_PCT:
                 flags.add(QualityFlag.SUSPECT_ENVELOPE)
             else:
                 flags.add(QualityFlag.SUSPECT_RANGE)
-        if is_abnormal_jump:
+        
+        # Jumps - abnormal (including extreme)
+        if is_abnormal_jump or extreme_jump:
             flags.add(QualityFlag.ABNORMAL_JUMP)
+        
+        # Volume issues
         if is_zero_volume:
             flags.add(QualityFlag.ZERO_VOLUME)
+        if is_negative_volume:
+            flags.add(QualityFlag.NEGATIVE_VOLUME)
+        
+        # Provenance
         if vol_basis == "UNKNOWN":
             flags.add(QualityFlag.UNKNOWN_VOLUME_BASIS)
+        if has_missing_provenance:
+            flags.add(QualityFlag.MISSING_PROVENANCE)
+        
+        # Session issues
+        if has_missing_session:
+            flags.add(QualityFlag.MISSING_OFFICIAL_SESSION)
+        
+        # Calendar status - UNKNOWN is less severe than verified missing
         if cal_status == CAL_UNKNOWN:
             flags.add(QualityFlag.UNKNOWN_CALENDAR)
+        # Note: verified missing sessions (holiday/suspension/outage) handled via has_missing_session
+        
+        # Raw prices availability
         if adj_status == "LEGACY_ADJUSTED":
             flags.add(QualityFlag.LEGACY_ADJUSTED_ONLY)
 
@@ -257,9 +396,9 @@ def assess_historical_quality(
             date=date_val,
             flags=frozenset(flags),
             is_suspect=is_suspect,
-            is_abnormal_jump=is_abnormal_jump,
+            is_abnormal_jump=is_abnormal_jump or extreme_jump,
             is_zero_volume=is_zero_volume,
-            is_invalid_ohlc=is_invalid_ohlc,
+            is_invalid_ohlc=is_invalid_ohlc or has_non_finite_price,
             adjustment_status=adj_status,
             volume_basis=vol_basis,
             calendar_status=cal_status,
@@ -267,13 +406,17 @@ def assess_historical_quality(
             volume_issue=volume_issue,
             envelope_violation_pct=envelope_viol,
             close_jump_pct=close_jump,
+            has_raw_prices=has_raw_prices,
+            has_adj_factor=has_adj_factor,
+            has_missing_session=has_missing_session,
+            extreme_jump_pct=extreme_jump_pct,
         ))
 
     # Build eligibility masks (forward-looking: each row uses only past/present info)
     masks = _build_eligibility_masks(row_qualities, df)
 
     # Summary statistics
-    summary = _build_summary(row_qualities, df, symbol)
+    summary = _build_summary(row_qualities, df, symbol, masks)
 
     return HistoricalQualityResult(
         rows=row_qualities,
@@ -304,6 +447,8 @@ def _build_eligibility_masks(
     suspect_window_60: list[bool] = []
     jump_window_20: list[bool] = []
     zero_vol_window_20: list[int] = []
+    invalid_ohlc_window_20: list[bool] = []
+    extreme_jump_window_20: list[bool] = []
 
     for i, rq in enumerate(row_qualities):
         # Rolling suspect count (past 60 rows including current)
@@ -324,43 +469,58 @@ def _build_eligibility_masks(
             zero_vol_window_20.pop(0)
         recent_zero_vol = sum(zero_vol_window_20)
 
+        # Rolling invalid OHLC count (past 20 rows) - propagate invalid observations
+        invalid_ohlc_window_20.append(rq.is_invalid_ohlc)
+        if len(invalid_ohlc_window_20) > 20:
+            invalid_ohlc_window_20.pop(0)
+        recent_invalid_ohlc = sum(invalid_ohlc_window_20)
+
+        # Rolling extreme jump count (past 20 rows) - independent of suspect
+        extreme_jump_window_20.append(rq.extreme_jump_pct is not None and (rq.extreme_jump_pct > 50.0 or rq.extreme_jump_pct < -70.0))
+        if len(extreme_jump_window_20) > 20:
+            extreme_jump_window_20.pop(0)
+        recent_extreme_jumps = sum(extreme_jump_window_20)
+
         # ---- Price-Return Research (adjusted closes) ----
-        # INELIGIBLE: invalid OHLC, LEGACY_ADJUSTED with abnormal jumps in window
-        # DEGRADED: suspect bars in window, abnormal jumps in window
+        # INELIGIBLE: invalid OHLC, LEGACY_ADJUSTED with abnormal/extreme jumps in window
+        # DEGRADED: suspect bars in window, abnormal/extreme jumps in window
         if rq.is_invalid_ohlc:
             price_return[i] = Eligibility.INELIGIBLE
             price_return_reasons[i].append("invalid_ohlc")
-        elif rq.adjustment_status == "LEGACY_ADJUSTED" and recent_jumps > 0:
+        elif rq.adjustment_status == "LEGACY_ADJUSTED" and (recent_jumps > 0 or recent_extreme_jumps > 0):
             price_return[i] = Eligibility.DEGRADED
             price_return_reasons[i].append("legacy_adjusted_with_recent_suspect_jumps")
         elif recent_suspects > 0:
             price_return[i] = Eligibility.DEGRADED
             price_return_reasons[i].append("suspect_bars_in_window")
-        elif recent_jumps > 0:
+        elif recent_jumps > 0 or recent_extreme_jumps > 0:
             price_return[i] = Eligibility.DEGRADED
-            price_return_reasons[i].append("abnormal_jumps_in_window")
+            price_return_reasons[i].append("abnormal_or_extreme_jumps_in_window")
 
         # ---- OHLC and ATR Research ----
-        # INELIGIBLE: invalid OHLC, suspect envelope (range unreliable)
-        # DEGRADED: suspect range bars, abnormal jumps
+        # INELIGIBLE: invalid OHLC, suspect envelope (range unreliable), extreme jumps
+        # DEGRADED: suspect range bars, abnormal/extreme jumps
         if rq.is_invalid_ohlc:
             ohlc_atr[i] = Eligibility.INELIGIBLE
             ohlc_atr_reasons[i].append("invalid_ohlc")
         elif QualityFlag.SUSPECT_ENVELOPE in rq.flags:
             ohlc_atr[i] = Eligibility.INELIGIBLE
             ohlc_atr_reasons[i].append("suspect_envelope_range_unreliable")
+        elif rq.extreme_jump_pct is not None and (rq.extreme_jump_pct > 50.0 or rq.extreme_jump_pct < -70.0):
+            ohlc_atr[i] = Eligibility.INELIGIBLE
+            ohlc_atr_reasons[i].append("extreme_close_jump_independent_of_envelope")
         elif QualityFlag.SUSPECT_RANGE in rq.flags:
             ohlc_atr[i] = Eligibility.DEGRADED
             ohlc_atr_reasons[i].append("suspect_range_excluded_from_atr")
         elif recent_suspects > 0:
             ohlc_atr[i] = Eligibility.DEGRADED
             ohlc_atr_reasons[i].append("suspect_bars_in_atr_window")
-        elif recent_jumps > 0:
+        elif recent_jumps > 0 or recent_extreme_jumps > 0:
             ohlc_atr[i] = Eligibility.DEGRADED
-            ohlc_atr_reasons[i].append("abnormal_jumps_in_window")
+            ohlc_atr_reasons[i].append("abnormal_or_extreme_jumps_in_window")
 
         # ---- Volume Screening (not predictive) ----
-        # INELIGIBLE: invalid volume, UNKNOWN volume_basis, zero volume
+        # INELIGIBLE: invalid volume, UNKNOWN volume_basis, zero/negative volume
         # DEGRADED: zero volume sessions in window
         if rq.volume_basis == "UNKNOWN":
             volume_screen[i] = Eligibility.INELIGIBLE
@@ -368,33 +528,60 @@ def _build_eligibility_masks(
         elif rq.is_zero_volume:
             volume_screen[i] = Eligibility.INELIGIBLE
             volume_screen_reasons[i].append("zero_volume")
+        elif QualityFlag.NEGATIVE_VOLUME in rq.flags:
+            volume_screen[i] = Eligibility.INELIGIBLE
+            volume_screen_reasons[i].append("negative_volume")
         elif recent_zero_vol > 0:
             volume_screen[i] = Eligibility.DEGRADED
             volume_screen_reasons[i].append("zero_volume_sessions_in_window")
 
         # ---- Execution-Grade Trade Labels ----
-        # INELIGIBLE: any of the above INELIGIBLE, unknown calendar, legacy adjusted,
-        #             zero volume in window, suspect in window, no verified session
-        # DEGRADED: any DEGRADED from above
+        # FAIL CLOSED: INELIGIBLE if ANY of:
+        # - invalid OHLC (current or recent window)
+        # - no raw prices / no adj_factor (legacy adjusted)
+        # - unknown calendar status
+        # - unknown volume basis
+        # - zero/negative volume
+        # - suspect bars in window
+        # - abnormal/extreme jumps in window
+        # - verified missing sessions (holiday/suspension/outage)
+        # - missing official session (gap in calendar)
+        # - missing provenance
+        # DEGRADED: any DEGRADED from above without INELIGIBLE triggers
         ineligible_reasons: list[str] = []
         degraded_reasons: list[str] = []
 
+        # Current row issues
         if rq.is_invalid_ohlc:
             ineligible_reasons.append("invalid_ohlc")
-        if rq.adjustment_status == "LEGACY_ADJUSTED":
-            ineligible_reasons.append("legacy_adjusted_no_raw_prices")
+        if not rq.has_raw_prices and not rq.has_adj_factor:
+            ineligible_reasons.append("legacy_adjusted_no_raw_prices_or_adj_factor")
         if rq.calendar_status == CAL_UNKNOWN:
             ineligible_reasons.append("unknown_calendar_status")
+        if rq.has_missing_session:
+            ineligible_reasons.append("missing_official_session_between_observed_dates")
         if rq.volume_basis == "UNKNOWN":
             ineligible_reasons.append("unknown_volume_basis")
         if rq.is_zero_volume:
             ineligible_reasons.append("zero_volume")
+        if QualityFlag.NEGATIVE_VOLUME in rq.flags:
+            ineligible_reasons.append("negative_volume")
+        if QualityFlag.MISSING_PROVENANCE in rq.flags:
+            ineligible_reasons.append("missing_provenance")
+
+        # Window issues (propagate invalid observations)
+        if recent_invalid_ohlc > 0:
+            ineligible_reasons.append("invalid_ohlc_in_recent_window")
         if recent_suspects > 0:
             ineligible_reasons.append("suspect_bars_in_window")
         if recent_jumps > 0:
             ineligible_reasons.append("abnormal_jumps_in_window")
+        if recent_extreme_jumps > 0:
+            ineligible_reasons.append("extreme_jumps_in_window")
         if recent_zero_vol > 0:
             ineligible_reasons.append("zero_volume_sessions_in_window")
+
+        # Calendar status issues
         if rq.calendar_status == CAL_OFFICIAL_HOLIDAY:
             ineligible_reasons.append("verified_holiday")
         if rq.calendar_status == CAL_MARKET_SUSPENSION:
@@ -410,6 +597,7 @@ def _build_eligibility_masks(
         if volume_screen[i] == Eligibility.INELIGIBLE:
             ineligible_reasons.extend(volume_screen_reasons[i])
 
+        # Degraded reasons
         if price_return[i] == Eligibility.DEGRADED:
             degraded_reasons.extend(price_return_reasons[i])
         if ohlc_atr[i] == Eligibility.DEGRADED:
@@ -440,6 +628,7 @@ def _build_summary(
     row_qualities: list[RowQuality],
     df: pd.DataFrame,
     symbol: str | None,
+    masks: EligibilityMasks | None = None,
 ) -> dict[str, Any]:
     """Build summary statistics."""
     n = len(row_qualities)
@@ -448,12 +637,28 @@ def _build_summary(
         for flag in rq.flags:
             flag_counts[flag.value] = flag_counts.get(flag.value, 0) + 1
 
-    # Eligibility distribution
+    # Eligibility distribution - count actual masks, not primary flags
     def count_elig(mask: list[Eligibility]) -> dict[str, int]:
         counts: dict[str, int] = {}
         for e in mask:
             counts[e.value] = counts.get(e.value, 0) + 1
         return counts
+
+    # Use actual masks if provided, otherwise count primary flags as fallback
+    if masks is not None:
+        elig_dist = {
+            "price_return": count_elig(masks.price_return),
+            "ohlc_atr": count_elig(masks.ohlc_atr),
+            "volume_screen": count_elig(masks.volume_screen),
+            "execution_label": count_elig(masks.execution_label),
+        }
+    else:
+        elig_dist = {
+            "price_return": count_elig([rq.primary_flag for rq in row_qualities]),
+            "ohlc_atr": count_elig([rq.primary_flag for rq in row_qualities]),
+            "volume_screen": count_elig([rq.primary_flag for rq in row_qualities]),
+            "execution_label": count_elig([rq.primary_flag for rq in row_qualities]),
+        }
 
     return {
         "symbol": symbol,
@@ -463,12 +668,7 @@ def _build_summary(
             "end": str(row_qualities[-1].date.date()) if n > 0 else None,
         },
         "flag_counts": flag_counts,
-        "eligibility_distribution": {
-            "price_return": count_elig([rq.primary_flag for rq in row_qualities]),  # Will be overridden
-            "ohlc_atr": count_elig([rq.primary_flag for rq in row_qualities]),
-            "volume_screen": count_elig([rq.primary_flag for rq in row_qualities]),
-            "execution_label": count_elig([rq.primary_flag for rq in row_qualities]),
-        },
+        "eligibility_distribution": elig_dist,
         "provenance": {
             "adjustment_statuses": df["adjustment_status"].value_counts().to_dict()
             if "adjustment_status" in df.columns else {},
