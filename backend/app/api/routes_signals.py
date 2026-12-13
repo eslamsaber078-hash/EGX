@@ -6,11 +6,12 @@ from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.models.entities import Signal, Stock, WatchlistItem
-from app.services.config_store import get_signal_config
+from app.services.config_store import get_setting, get_signal_config
 from app.services.dashboard import latest_signals
 from app.services.freshness import signal_state
 from app.services.market_data import latest_quotes
 from app.services.serializers import signal_to_dict
+from app.services.verification import verification_state_of
 
 router = APIRouter()
 
@@ -33,8 +34,17 @@ def list_signals(
     stmt = stmt.order_by(Signal.created_at.desc(), Signal.id.desc()).limit(limit)
     rows = db.execute(stmt).all()
     max_stale = int(get_signal_config(db)["max_stale_days"])
+    verification = get_setting(db, "tv_stock_verification", {})
     return {
-        "items": [signal_to_dict(s, st, max_stale_days=max_stale) for s, st in rows],
+        "items": [
+            signal_to_dict(
+                s,
+                st,
+                max_stale_days=max_stale,
+                verification_state=verification_state_of(verification, st.symbol),
+            )
+            for s, st in rows
+        ],
         "count": len(rows),
     }
 
@@ -44,9 +54,16 @@ def latest(db: Session = Depends(get_db)) -> dict:
     pairs = latest_signals(db)
     quotes = latest_quotes(db, [st.id for _, st in pairs])
     max_stale = int(get_signal_config(db)["max_stale_days"])
+    verification = get_setting(db, "tv_stock_verification", {})
     return {
         "items": [
-            signal_to_dict(s, st, reference_date=quotes.get(st.id, {}).get("date"), max_stale_days=max_stale)
+            signal_to_dict(
+                s,
+                st,
+                reference_date=quotes.get(st.id, {}).get("date"),
+                max_stale_days=max_stale,
+                verification_state=verification_state_of(verification, st.symbol),
+            )
             for s, st in pairs
         ]
     }
@@ -61,12 +78,18 @@ def get_watchlist(db: Session = Depends(get_db)) -> dict:
     quotes = latest_quotes(db, ids)
     latest_by_stock = {st.id: s for s, st in latest_signals(db)}
     max_stale = int(get_signal_config(db)["max_stale_days"])
+    verification = get_setting(db, "tv_stock_verification", {})
     items = []
     for w, stock in rows:
         quote = quotes.get(stock.id, {})
         sig = latest_by_stock.get(stock.id)
         state = (
-            signal_state(sig, reference_date=quote.get("date"), max_stale_days=max_stale)
+            signal_state(
+                sig,
+                reference_date=quote.get("date"),
+                max_stale_days=max_stale,
+                verification_state=verification_state_of(verification, stock.symbol),
+            )
             if sig is not None
             else None
         )
@@ -80,6 +103,8 @@ def get_watchlist(db: Session = Depends(get_db)) -> dict:
                 "score": sig.total_score if sig else None,
                 "signal_state": state["state"] if state else None,
                 "signal_actionable": state["actionable"] if state else False,
+                "execution_eligible": state["execution_eligible"] if state else False,
+                "verification_state": verification_state_of(verification, stock.symbol),
                 "data_date": state["data_date"] if state else None,
                 "added_at": w.added_at.isoformat(),
             }

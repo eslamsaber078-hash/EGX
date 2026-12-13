@@ -16,6 +16,12 @@ from app.services.market_data import prices_df, sync_market_data
 from app.services.news import score_news
 from app.services.opportunities import evaluate_all as evaluate_opportunities
 from app.services.signal_tracking import evaluate_due_outcomes, track_signal
+from app.services.verification import (
+    STATE_AR,
+    VERIFIED,
+    execution_eligible,
+    verification_state_of,
+)
 from app.signals.engine import build_signal
 
 logger = logging.getLogger(__name__)
@@ -26,32 +32,38 @@ def _aware(dt: datetime) -> datetime:
 
 
 def _verification_problem(verification: dict, symbol: str) -> dict | None:
-    """Return the per-stock verification failure, if the secondary source flagged one."""
-    if not verification.get("available"):
+    """Return the blocking verification entry, or None when execution-verified.
+
+    Fail closed: an unavailable, stale, invalid, unaligned or mismatched
+    comparison all block execution (only ``VERIFIED`` passes).
+    """
+    state = verification_state_of(verification, symbol)
+    if state == VERIFIED:
         return None
-    entry = (verification.get("symbols") or {}).get(symbol)
-    if entry is None or entry.get("ok") is not False:
-        return None
+    entry = dict((verification.get("symbols") or {}).get(symbol) or {})
+    entry["state"] = state
+    entry.setdefault("reason", state.lower())
     return entry
 
 
-def _apply_gate(payload: dict, problem: dict) -> None:
-    """An actionable call requires a verified last close; otherwise hold."""
-    if problem.get("reason") == "mismatch":
-        note = (
-            "تم تعليق الإشارة: سعر الإغلاق الأخير لم يطابق المصدر الثاني "
-            f"(فرق {problem.get('deviation_pct', '—')}%). يُستأنف التقييم بعد تطابق السعر في الدورة القادمة."
-        )
-    else:
-        note = "تم تعليق الإشارة: تعذّر التحقق من سعر الإغلاق الأخير مقابل مصدر ثانٍ."
-    payload["action"] = "HOLD"
-    payload["entry_low"] = None
-    payload["entry_high"] = None
-    payload["stop_loss"] = None
-    payload["target1"] = None
-    payload["target2"] = None
-    payload["risk_reward"] = None
-    payload["risks"] = ([note] + list(payload.get("risks") or []))[:6]
+def _execution_block_note(state: str) -> str:
+    reason = STATE_AR.get(state, "تعذّر التحقق من سعر الإغلاق الأخير.")
+    return f"صلاحية التنفيذ موقوفة: {reason} الإشارة البحثية محفوظة كما هي."
+
+
+def _apply_execution_gate(payload: dict, state: str) -> None:
+    """Annotate execution eligibility without altering the research signal.
+
+    The research action (BUY/SELL/HOLD) and its plan are preserved for study;
+    only execution eligibility is blocked when verification is not VERIFIED.
+    Missing verification is never turned into an artificial HOLD prediction.
+    """
+    action = (payload.get("action") or "").upper()
+    eligible = execution_eligible(action, state)
+    payload["verification_state"] = state
+    payload["execution_eligible"] = eligible
+    if action in ("BUY", "SELL") and not eligible:
+        payload["risks"] = ([_execution_block_note(state)] + list(payload.get("risks") or []))[:6]
 
 
 def _apply(row: Signal, payload: dict, stock: Stock, now: datetime) -> None:
@@ -117,10 +129,10 @@ def generate_signals(db: Session, symbols: list[str] | None = None) -> dict:
                 continue
 
             problem = _verification_problem(verification, stock.symbol)
-            if problem is not None:
-                if payload["action"] != "HOLD":
-                    summary["gated"] += 1
-                _apply_gate(payload, problem)
+            verification_state = problem["state"] if problem is not None else VERIFIED
+            _apply_execution_gate(payload, verification_state)
+            if payload["action"] != "HOLD" and not payload.get("execution_eligible", False):
+                summary["gated"] += 1
 
             latest = db.scalar(
                 select(Signal)
@@ -181,7 +193,11 @@ def generate_signals(db: Session, symbols: list[str] | None = None) -> dict:
             db.refresh(row)
             summary["created"] += 1
             _track_row(db, row, stock, summary)
-            if row.status == "NEW" and row.action in ("BUY", "SELL"):
+            if (
+                row.status == "NEW"
+                and row.action in ("BUY", "SELL")
+                and payload.get("execution_eligible", False)
+            ):
                 if alerts.notify_for_signal(db, row, stock, pref) is not None:
                     summary["notified"] += 1
         except Exception as exc:  # pragma: no cover - defensive

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from sqlalchemy import func, select
@@ -28,8 +29,18 @@ from app.services.config_store import set_setting
 from app.services.data_quality import clean_frame
 from app.services.news import sync_news
 from app.services.trading_calendar import cairo_today, record_evidence
+from app.services.verification import (
+    ALL_STATES,
+    MISMATCH,
+    UNAVAILABLE,
+    VERIFIED,
+    evaluate_verification,
+    resolve_index_write_date,
+)
 
 logger = logging.getLogger(__name__)
+
+CAIRO = ZoneInfo("Africa/Cairo")
 
 # Primary and secondary feeds must agree within half a percent on the last close.
 _VERIFY_TOLERANCE = 0.005
@@ -48,6 +59,20 @@ def _finite(value) -> bool:
         return value is not None and float(value) == float(value)
     except (TypeError, ValueError):
         return False
+
+
+def _epoch_to_utc(value) -> datetime | None:
+    """Convert an epoch-seconds field to an aware UTC datetime, or None."""
+    if not _finite(value):
+        return None
+    try:
+        return datetime.fromtimestamp(float(value), tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _cairo_date(value: datetime | None) -> date | None:
+    return value.astimezone(CAIRO).date() if value is not None else None
 
 
 def _provenance(provider_name: str, record: dict) -> dict:
@@ -101,69 +126,125 @@ def finalize_closed_sessions(db: Session, *, today: date | None = None) -> int:
 
 
 def _secondary_feed(db: Session, stocks: list[Stock], stats: dict) -> None:
-    """Verify last closes, store real fundamentals and index levels from TradingView.
+    """Verify FINAL closes, store real fundamentals and completed index levels.
 
-    Any failure is contained: the primary sync still succeeds and the UI shows
-    that secondary verification is unavailable at the moment.
+    Comparison rules (Phase L2.1):
+
+      * only the last **FINAL** primary candle is selected (a PROVISIONAL
+        same-day bar is never used);
+      * the secondary reference is its derived *previous close*
+        (``close - change_abs``), never the live current-session quote;
+      * prices are compared raw-to-raw and only when sessions align.
+
+    Every outcome is an explicit :mod:`app.services.verification` state.  Any
+    failure is contained: the primary sync still succeeds and the stored state
+    becomes ``UNAVAILABLE`` (fail closed) instead of silently passing.
     """
     by_symbol = {s.symbol: s for s in stocks}
     if not by_symbol:
         return
+    symbols = list(by_symbol)
     try:
-        quotes = tv_feed.fetch_stock_snapshot(list(by_symbol))
+        quotes = tv_feed.fetch_stock_snapshot(symbols)
     except Exception as exc:  # network/HTTP errors must not break the sync
         logger.warning("Secondary verification unavailable: %s", exc)
-        stats["verification"] = {"available": False, "error": str(exc)[:200]}
+        unavailable = {
+            sym: {"state": UNAVAILABLE, "ok": None, "reason": "feed_unavailable"}
+            for sym in symbols
+        }
+        report = {
+            "available": False,
+            "at": datetime.now(timezone.utc).isoformat(),
+            "provider": "tradingview",
+            "error": str(exc)[:200],
+            "total": len(symbols),
+            "verified": 0,
+            "states": {UNAVAILABLE: len(symbols)},
+        }
+        stats["verification"] = report
+        set_setting(db, "tv_verification", report)
         set_setting(
             db,
             "tv_stock_verification",
-            {"available": False, "at": datetime.now(timezone.utc).isoformat(), "symbols": {}},
+            {"available": False, "at": report["at"], "states": report["states"], "symbols": unavailable},
         )
         return
 
+    observed_at = datetime.now(timezone.utc)
     verified = 0
     mismatches: list[dict] = []
     missing: list[str] = []
     fundamentals = 0
     per_stock: dict[str, dict] = {}
-    session = db.scalar(select(func.max(PriceDaily.date)))
+    state_counts: dict[str, int] = {state: 0 for state in ALL_STATES}
 
     for symbol, stock in by_symbol.items():
         quote = quotes.get(symbol)
         if quote is None:
             missing.append(symbol)
-            per_stock[symbol] = {"ok": False, "reason": "missing"}
+            per_stock[symbol] = {"state": UNAVAILABLE, "ok": None, "reason": "missing"}
+            state_counts[UNAVAILABLE] += 1
             continue
+
+        # Explicit FINAL-only selection: a PROVISIONAL same-day bar is ignored.
         last = db.execute(
-            select(PriceDaily.date, PriceDaily.close)
-            .where(PriceDaily.stock_id == stock.id, PriceDaily.close > 0, PriceDaily.high >= PriceDaily.low)
+            select(
+                PriceDaily.date,
+                PriceDaily.close,
+                PriceDaily.raw_close,
+                PriceDaily.adj_factor,
+                PriceDaily.adjustment_status,
+                PriceDaily.status,
+            )
+            .where(
+                PriceDaily.stock_id == stock.id,
+                PriceDaily.status == CANDLE_FINAL,
+                PriceDaily.close > 0,
+                PriceDaily.high >= PriceDaily.low,
+            )
             .order_by(PriceDaily.date.desc())
             .limit(1)
         ).first()
-        if last is None:
-            continue
-        if quote.get("close"):
-            deviation = abs(float(last.close) / float(quote["close"]) - 1)
-            if deviation <= _VERIFY_TOLERANCE:
-                verified += 1
-                per_stock[symbol] = {"ok": True, "reason": "match"}
-            else:
-                mismatches.append(
-                    {
-                        "symbol": symbol,
-                        "primary_close": round(float(last.close), 2),
-                        "secondary_close": round(float(quote["close"]), 2),
-                        "deviation_pct": round(deviation * 100, 2),
-                    }
-                )
-                per_stock[symbol] = {
-                    "ok": False,
-                    "reason": "mismatch",
-                    "deviation_pct": round(deviation * 100, 2),
-                    "primary_close": round(float(last.close), 2),
-                    "secondary_close": round(float(quote["close"]), 2),
-                }
 
+        if last is None:
+            per_stock[symbol] = {"state": UNAVAILABLE, "ok": None, "reason": "no_final_primary"}
+            state_counts[UNAVAILABLE] += 1
+            continue
+
+        session_dt = _epoch_to_utc(quote.get("time")) or _epoch_to_utc(quote.get("update_time"))
+        secondary_session_date = _cairo_date(session_dt)
+        secondary_update_time = _epoch_to_utc(quote.get("update_time"))
+
+        result = evaluate_verification(
+            primary_date=last.date,
+            primary_status=last.status,
+            primary_close=last.close,
+            primary_raw_close=last.raw_close,
+            primary_adj_factor=last.adj_factor,
+            primary_adjustment_status=last.adjustment_status,
+            secondary_previous_close=quote.get("previous_close"),
+            secondary_session_date=secondary_session_date,
+            secondary_update_time=secondary_update_time,
+            observed_at=observed_at,
+            tolerance=_VERIFY_TOLERANCE,
+        )
+        result["update_mode"] = quote.get("update_mode")
+        result["current_session"] = quote.get("current_session")
+        per_stock[symbol] = result
+        state_counts[result["state"]] = state_counts.get(result["state"], 0) + 1
+        if result["state"] == VERIFIED:
+            verified += 1
+        elif result["state"] == MISMATCH:
+            mismatches.append(
+                {
+                    "symbol": symbol,
+                    "primary_close": result.get("primary_comparison_value"),
+                    "secondary_close": result.get("secondary_previous_close"),
+                    "deviation_pct": result.get("deviation_pct"),
+                }
+            )
+
+        # Fundamentals are independent of the price-comparison verdict.
         exists = db.scalar(
             select(Fundamental.id)
             .where(
@@ -202,20 +283,32 @@ def _secondary_feed(db: Session, stocks: list[Stock], stats: dict) -> None:
     db.commit()
     stats["fundamentals"] += fundamentals
 
+    # Index observations: only a completed session may be persisted, under its
+    # own true date.  A live current-session quote is never written (and must
+    # never be relabelled with a previous session's date).
     indices = 0
     try:
         index_quotes = tv_feed.fetch_indices()
     except Exception as exc:
         logger.warning("Secondary index feed unavailable: %s", exc)
         index_quotes = {}
-    if index_quotes and session is not None:
+    if index_quotes:
         meta_by_code = {m.symbol: m for m in INDEX_META}
+        today = cairo_today()
         for code, values in index_quotes.items():
             meta = meta_by_code.get(code)
             if meta is None:
                 continue
+            idx_dt = _epoch_to_utc(values.get("time")) or _epoch_to_utc(values.get("update_time"))
+            write_date = resolve_index_write_date(
+                index_session_date=_cairo_date(idx_dt), today=today
+            )
+            if write_date is None:
+                continue
             exists = db.scalar(
-                select(IndexDaily.id).where(IndexDaily.symbol == code, IndexDaily.date == session).limit(1)
+                select(IndexDaily.id)
+                .where(IndexDaily.symbol == code, IndexDaily.date == write_date)
+                .limit(1)
             )
             if exists is not None:
                 continue
@@ -223,7 +316,7 @@ def _secondary_feed(db: Session, stocks: list[Stock], stats: dict) -> None:
                 IndexDaily(
                     symbol=code,
                     name_ar=meta.name_ar,
-                    date=session,
+                    date=write_date,
                     close=float(values["close"]),
                     change_pct=round(float(values["change_pct"]), 2),
                     is_demo=False,
@@ -235,12 +328,13 @@ def _secondary_feed(db: Session, stocks: list[Stock], stats: dict) -> None:
 
     report = {
         "available": True,
-        "at": datetime.now(timezone.utc).isoformat(),
+        "at": observed_at.isoformat(),
         "provider": "tradingview",
         "verified": verified,
         "total": len(by_symbol),
         "mismatches": mismatches,
         "missing": missing,
+        "states": state_counts,
         "fundamentals": fundamentals,
         "indices": indices,
     }
@@ -249,7 +343,7 @@ def _secondary_feed(db: Session, stocks: list[Stock], stats: dict) -> None:
     set_setting(
         db,
         "tv_stock_verification",
-        {"available": True, "at": report["at"], "symbols": per_stock},
+        {"available": True, "at": report["at"], "states": state_counts, "symbols": per_stock},
     )
 
 

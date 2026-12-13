@@ -29,8 +29,14 @@ def signal_to_dict(
     *,
     reference_date: date | datetime | None = None,
     max_stale_days: int = 4,
+    verification_state: str | None = None,
 ) -> dict:
-    state = signal_state(sig, reference_date=reference_date, max_stale_days=max_stale_days)
+    state = signal_state(
+        sig,
+        reference_date=reference_date,
+        max_stale_days=max_stale_days,
+        verification_state=verification_state,
+    )
     return {
         "id": sig.id,
         "symbol": stock.symbol,

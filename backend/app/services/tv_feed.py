@@ -2,18 +2,29 @@
 
 Used for three things the primary price feed cannot provide:
 
-1. independent verification of the latest close for every stock,
+1. an independent previous-close reference for verification,
 2. EGX30 / EGX70 index levels and daily change,
 3. real fundamentals (P/E, P/B, EPS, revenue/profit growth, D/E, dividend yield).
 
-The feed is public but unofficial and delayed ~15 minutes; the UI labels it as a
-secondary source and never presents it as the licensed exchange feed.
+The feed is public but unofficial and delayed ~15 minutes (``update_mode``
+reports ``delayed_streaming_900``); the UI labels it as a secondary source and
+never presents it as the licensed exchange feed.  The snapshot now also carries
+``change_abs``, ``time``, ``update_time``, ``update_mode``, ``current_session``,
+``exchange`` and ``currency`` so downstream code can establish session
+alignment and provenance instead of guessing.
+
+Rate limits are respected with a small, bounded retry on HTTP 429 that honours
+``Retry-After`` (capped).  No access control is bypassed.
 """
 from __future__ import annotations
 
 import logging
+import math
+import time
 
 import httpx
+
+from app.services.verification import derive_previous_close
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +40,7 @@ STOCK_COLUMNS = [
     "name",
     "close",
     "change",
+    "change_abs",
     "volume",
     "market_cap_basic",
     "price_earnings_ttm",
@@ -41,22 +53,76 @@ STOCK_COLUMNS = [
     "total_revenue_yoy_growth_fy",
     "net_income_yoy_growth_fy",
     "return_on_equity",
+    "time",
+    "update_time",
+    "update_mode",
+    "current_session",
+    "exchange",
+    "currency",
 ]
 
-INDEX_COLUMNS = ["name", "description", "close", "change", "volume"]
+INDEX_COLUMNS = [
+    "name",
+    "description",
+    "close",
+    "change",
+    "change_abs",
+    "volume",
+    "time",
+    "update_time",
+    "update_mode",
+    "current_session",
+    "exchange",
+]
+
+# Bounded rate-limit handling: at most this many retries, each wait capped.
+MAX_RETRIES = 2
+DEFAULT_RETRY_DELAY = 1.0
+MAX_RETRY_DELAY = 8.0
+
+
+def _parse_retry_after(value) -> float | None:
+    """Parse a Retry-After header expressed in seconds (HTTP-date is ignored)."""
+    if value is None:
+        return None
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
 
 
 def _scan(tickers: list[str], columns: list[str]) -> list[dict]:
     body = {"symbols": {"tickers": tickers, "query": {"types": []}}, "columns": columns}
-    resp = httpx.post(SCAN_URL, json=body, headers=_HEADERS, timeout=20)
-    resp.raise_for_status()
-    payload = resp.json()
-    rows = []
-    for row in payload.get("data") or []:
-        values = dict(zip(columns, row.get("d") or []))
-        values["ticker"] = row.get("s", "")
-        rows.append(values)
-    return rows
+    attempt = 0
+    while True:
+        resp = httpx.post(SCAN_URL, json=body, headers=_HEADERS, timeout=20)
+        if resp.status_code == 429:
+            retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+            if attempt >= MAX_RETRIES:
+                logger.warning("TradingView rate limited; retries exhausted")
+                resp.raise_for_status()
+            delay = DEFAULT_RETRY_DELAY * (2 ** attempt) if retry_after is None else retry_after
+            delay = min(max(delay, 0.0), MAX_RETRY_DELAY)
+            logger.warning(
+                "TradingView rate limited (429); waiting %.2fs before retry %d/%d",
+                delay,
+                attempt + 1,
+                MAX_RETRIES,
+            )
+            time.sleep(delay)
+            attempt += 1
+            continue
+        resp.raise_for_status()
+        payload = resp.json()
+        rows = []
+        for row in payload.get("data") or []:
+            values = dict(zip(columns, row.get("d") or []))
+            values["ticker"] = row.get("s", "")
+            rows.append(values)
+        return rows
 
 
 def _symbol_of(ticker: str) -> str:
@@ -72,27 +138,39 @@ def fetch_stock_snapshot(symbols: list[str]) -> dict[str, dict]:
         symbol = _symbol_of(row["ticker"])
         if symbol not in symbols:
             continue
+        close = row.get("close")
+        change_abs = row.get("change_abs")
         out[symbol] = {
-            "close": row["close"],
-            "change_pct": row["change"],
-            "volume": row["volume"],
-            "market_cap": row["market_cap_basic"],
-            "pe": row["price_earnings_ttm"],
-            "pb": row["price_book_fq"],
-            "dividend_yield_pct": row["dividends_yield"],
-            "eps": row["earnings_per_share_basic_ttm"],
-            "debt_to_equity": row["debt_to_equity_fq"],
-            "revenue": row["total_revenue"],
-            "net_income": row["net_income"],
-            "revenue_growth_pct": row["total_revenue_yoy_growth_fy"],
-            "net_income_growth_pct": row["net_income_yoy_growth_fy"],
-            "roe_pct": row["return_on_equity"],
+            "close": close,
+            "change_pct": row.get("change"),
+            "change_abs": change_abs,
+            # Raw previous-session close only; None when not derivable.
+            "previous_close": derive_previous_close(close, change_abs),
+            "volume": row.get("volume"),
+            "market_cap": row.get("market_cap_basic"),
+            "pe": row.get("price_earnings_ttm"),
+            "pb": row.get("price_book_fq"),
+            "dividend_yield_pct": row.get("dividends_yield"),
+            "eps": row.get("earnings_per_share_basic_ttm"),
+            "debt_to_equity": row.get("debt_to_equity_fq"),
+            "revenue": row.get("total_revenue"),
+            "net_income": row.get("net_income"),
+            "revenue_growth_pct": row.get("total_revenue_yoy_growth_fy"),
+            "net_income_growth_pct": row.get("net_income_yoy_growth_fy"),
+            "roe_pct": row.get("return_on_equity"),
+            # Provenance for session alignment / freshness (epoch seconds).
+            "time": row.get("time"),
+            "update_time": row.get("update_time"),
+            "update_mode": row.get("update_mode"),
+            "current_session": row.get("current_session"),
+            "exchange": row.get("exchange"),
+            "currency": row.get("currency"),
         }
     return out
 
 
 def fetch_indices() -> dict[str, dict]:
-    """Return {EGX30|EGX70: {close, change_pct, volume}}."""
+    """Return {EGX30|EGX70: {close, change_pct, volume, provenance...}}."""
     tickers = list(INDEX_TICKERS.values())
     rows = _scan(tickers, INDEX_COLUMNS)
     by_ticker = {row["ticker"]: row for row in rows}
@@ -104,7 +182,13 @@ def fetch_indices() -> dict[str, dict]:
         out[code] = {
             "close": float(row["close"]),
             "change_pct": float(row["change"] or 0.0),
+            "change_abs": row.get("change_abs"),
             "volume": row.get("volume"),
             "description": row.get("description") or code,
+            "time": row.get("time"),
+            "update_time": row.get("update_time"),
+            "update_mode": row.get("update_mode"),
+            "current_session": row.get("current_session"),
+            "exchange": row.get("exchange"),
         }
     return out

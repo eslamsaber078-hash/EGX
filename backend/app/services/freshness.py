@@ -41,12 +41,18 @@ def signal_state(
     *,
     reference_date: date | datetime | None = None,
     max_stale_days: int = 4,
+    verification_state: str | None = None,
 ) -> dict:
     """Classify a stored signal and decide whether it is actionable now.
 
     ``reference_date`` should be the last valid price session for the freshest
     signal; historical rows fall back to the signal's own timestamp so old
     recommendations age out instead of looking current.
+
+    ``verification_state`` (optional) separates *research* actionability
+    (fresh BUY/SELL) from *execution* eligibility: when a state is supplied,
+    execution requires ``VERIFIED`` exactly (fail closed).  When it is omitted,
+    legacy freshness-only behaviour is preserved.
     """
     ref = _as_date(reference_date) or _as_date(signal.created_at)
     age_days = max(0, (_today() - ref).days) if ref else None
@@ -72,10 +78,20 @@ def signal_state(
         state = ACTIVE
         reason = "إشارة حديثة ضمن حد الحداثة المعتمد."
 
+    research_actionable = state == ACTIVE and action in ("BUY", "SELL")
+    if verification_state is None:
+        execution_ready = research_actionable
+    else:
+        execution_ready = research_actionable and verification_state == "VERIFIED"
+
     return {
         "state": state,
         "state_ar": STATE_AR[state],
-        "actionable": state == ACTIVE and action in ("BUY", "SELL"),
+        # ``actionable`` stays the execution gate for existing callers.
+        "actionable": execution_ready,
+        "research_actionable": research_actionable,
+        "execution_eligible": execution_ready,
+        "verification_state": verification_state,
         "data_date": ref.isoformat() if ref else None,
         "age_days": age_days,
         "max_stale_days": max_stale_days,
@@ -83,5 +99,12 @@ def signal_state(
     }
 
 
-def is_actionable(signal, *, reference_date=None, max_stale_days: int = 4) -> bool:
-    return signal_state(signal, reference_date=reference_date, max_stale_days=max_stale_days)["actionable"]
+def is_actionable(
+    signal, *, reference_date=None, max_stale_days: int = 4, verification_state: str | None = None
+) -> bool:
+    return signal_state(
+        signal,
+        reference_date=reference_date,
+        max_stale_days=max_stale_days,
+        verification_state=verification_state,
+    )["actionable"]

@@ -60,8 +60,8 @@ def test_insufficient_history_is_rejected():
     assert sig is None
 
 
-def test_unverified_close_gates_actionable_signal():
-    from app.services.pipeline import _apply_gate, _verification_problem
+def test_unverified_close_blocks_execution_but_keeps_research_signal():
+    from app.services.pipeline import _apply_execution_gate, _verification_problem
 
     payload = {
         "action": "BUY",
@@ -75,20 +75,26 @@ def test_unverified_close_gates_actionable_signal():
     }
     verification = {
         "available": True,
-        "symbols": {"TEST": {"ok": False, "reason": "mismatch", "deviation_pct": 1.2}},
+        "symbols": {"TEST": {"state": "MISMATCH", "ok": False, "reason": "mismatch", "deviation_pct": 1.2}},
     }
     problem = _verification_problem(verification, "TEST")
     assert problem is not None
-    _apply_gate(payload, problem)
-    assert payload["action"] == "HOLD"
-    assert payload["entry_low"] is None and payload["stop_loss"] is None
-    assert payload["target1"] is None and payload["risk_reward"] is None
-    assert "تعليق الإشارة" in payload["risks"][0]
+    assert problem["state"] == "MISMATCH"
+    _apply_execution_gate(payload, problem["state"])
+    # The research action and its plan are preserved, not rewritten to HOLD.
+    assert payload["action"] == "BUY"
+    assert payload["entry_low"] == 1.0 and payload["risk_reward"] == 2.0
+    assert payload["execution_eligible"] is False
+    assert "صلاحية التنفيذ" in payload["risks"][0]
 
 
-def test_verified_or_unavailable_source_does_not_gate():
+def test_verified_allows_execution_and_unavailable_fails_closed():
     from app.services.pipeline import _verification_problem
 
-    assert _verification_problem({"available": True, "symbols": {"TEST": {"ok": True}}}, "TEST") is None
-    assert _verification_problem({"available": False, "symbols": {}}, "TEST") is None
-    assert _verification_problem({"available": True, "symbols": {}}, "TEST") is None
+    assert _verification_problem({"available": True, "symbols": {"TEST": {"state": "VERIFIED", "ok": True}}}, "TEST") is None
+    # Fail closed when the secondary provider is unavailable.
+    problem = _verification_problem({"available": False, "symbols": {}}, "TEST")
+    assert problem is not None and problem["state"] == "UNAVAILABLE"
+    # A symbol with no verdict also fails closed.
+    problem = _verification_problem({"available": True, "symbols": {}}, "TEST")
+    assert problem is not None and problem["state"] == "UNAVAILABLE"

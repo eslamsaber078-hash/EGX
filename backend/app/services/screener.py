@@ -7,6 +7,7 @@ from app.services.config_store import get_setting, get_signal_config
 from app.services.dashboard import latest_signals
 from app.services.market_data import latest_quotes
 from app.services.serializers import signal_to_dict, verification_status
+from app.services.verification import verification_state_of
 
 
 def sectors(db: Session) -> list[dict]:
@@ -40,7 +41,13 @@ def screener(
     rows = []
     for sig, stock in pairs:
         q = quotes.get(stock.id, {})
-        item = signal_to_dict(sig, stock, reference_date=q.get("date"), max_stale_days=max_stale)
+        item = signal_to_dict(
+            sig,
+            stock,
+            reference_date=q.get("date"),
+            max_stale_days=max_stale,
+            verification_state=verification_state_of(verification, stock.symbol),
+        )
         item["change_pct"] = q.get("change_pct")
         item["volume"] = q.get("volume")
         item["verified"] = verification_status(verification, stock.symbol)

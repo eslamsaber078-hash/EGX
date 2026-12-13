@@ -20,6 +20,7 @@ from app.services.dashboard import latest_signals
 from app.services.freshness import signal_state
 from app.services.market_data import data_end_date, latest_index, latest_quotes
 from app.services.news import news_availability
+from app.services.verification import ALL_STATES, MISMATCH, UNAVAILABLE, VERIFIED
 
 SENTIMENT_AR = {"positive": "إيجابية", "negative": "سلبية", "neutral": "محايدة"}
 IMPACT_AR = {"high": "عالية", "medium": "متوسطة", "low": "منخفضة"}
@@ -41,11 +42,17 @@ def _iso(dt: datetime | None) -> str | None:
 
 def _verification_entry(verification: dict, symbol: str) -> dict:
     entry = (verification.get("symbols") or {}).get(symbol) or {}
+    state = entry.get("state")
+    if state not in ALL_STATES:
+        ok = entry.get("ok")
+        state = VERIFIED if ok is True else (MISMATCH if ok is False else UNAVAILABLE)
     return {
         "available": bool(verification.get("available")),
         "ok": entry.get("ok"),
         "reason": entry.get("reason"),
+        "state": state,
         "deviation_pct": entry.get("deviation_pct"),
+        "execution_eligible": state == VERIFIED,
         "at": verification.get("at"),
         "provider": verification.get("provider") or "tradingview",
     }
@@ -385,6 +392,7 @@ def _candidate(
             signal,
             reference_date=quote.get("date") or last_bar,
             max_stale_days=int(config["max_stale_days"]),
+            verification_state=verification.get("state"),
         ),
         "sources": _sources(
             quote=quote,
@@ -400,7 +408,7 @@ def _candidate(
 
 
 def _market_context(
-    db: Session, pairs: list[tuple], quotes: dict[int, dict], max_stale_days: int
+    db: Session, pairs: list[tuple], quotes: dict[int, dict], verification: dict, max_stale_days: int
 ) -> dict:
     changes = [q["change_pct"] for q in quotes.values() if "change_pct" in q]
     advancers = sum(1 for c in changes if c > 0)
@@ -419,7 +427,12 @@ def _market_context(
     else:
         direction = "السوق يتداول عرضيًا"
     states = [
-        signal_state(sig, reference_date=quotes.get(st.id, {}).get("date"), max_stale_days=max_stale_days)
+        signal_state(
+            sig,
+            reference_date=quotes.get(st.id, {}).get("date"),
+            max_stale_days=max_stale_days,
+            verification_state=_verification_entry(verification, st.symbol)["state"],
+        )
         for sig, st in pairs
     ]
     counts = {
@@ -467,6 +480,7 @@ def _positions_advice(
                 sig,
                 reference_date=quote.get("date"),
                 max_stale_days=int(config["max_stale_days"]),
+                verification_state=v_entry.get("state"),
             )
             if sig is not None
             else None
@@ -513,6 +527,7 @@ def _positions_advice(
                 "signal_state": sig_state["state"] if sig_state else None,
                 "signal_state_ar": sig_state["state_ar"] if sig_state else None,
                 "signal_actionable": sig_state["actionable"] if sig_state else False,
+                "execution_eligible": sig_state["execution_eligible"] if sig_state else False,
                 "stop_loss": sig.stop_loss if sig else None,
                 "target1": sig.target1 if sig else None,
                 "verified": v_entry.get("ok"),
@@ -549,15 +564,14 @@ def advisor_payload(db: Session, capital: float = 100000.0, risk_pct: float = 1.
             continue
         if sig.entry_low is None or sig.entry_high is None or sig.stop_loss is None:
             continue
+        entry = _verification_entry(verification, stock.symbol)
         state = signal_state(
             sig,
             reference_date=quotes.get(stock.id, {}).get("date"),
             max_stale_days=int(config["max_stale_days"]),
+            verification_state=entry["state"],
         )
-        if not state["actionable"]:
-            continue
-        entry = _verification_entry(verification, stock.symbol)
-        if entry["available"] and entry["ok"] is False:
+        if not state["execution_eligible"]:
             continue
         (buys if sig.action == "BUY" else sells).append((sig, stock, entry))
 
@@ -655,7 +669,7 @@ def advisor_payload(db: Session, capital: float = 100000.0, risk_pct: float = 1.
         "best_sell": best_sell,
         "alternatives": alternatives,
         "positions_advice": _positions_advice(db, pairs, quotes, verification, config),
-        "market": _market_context(db, pairs, quotes, int(config["max_stale_days"])),
+        "market": _market_context(db, pairs, quotes, verification, int(config["max_stale_days"])),
         "data_status": data_status,
         "hold_note_ar": (
             None

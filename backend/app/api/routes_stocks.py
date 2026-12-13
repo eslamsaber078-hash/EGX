@@ -86,19 +86,26 @@ def stock_detail(symbol: str, db: Session = Depends(get_db)) -> dict:
     ).all()
     quote = latest_quotes(db, [stock.id]).get(stock.id)
     max_stale = int(get_signal_config(db)["max_stale_days"])
-    signals = [
-        signal_to_dict(s, stock, reference_date=quote.get("date") if quote and i == 0 else None, max_stale_days=max_stale)
-        for i, (s, _) in enumerate(hist)
-    ]
-    latest = signals[0] if signals else None
-
-    watched = db.scalar(select(WatchlistItem.id).where(WatchlistItem.stock_id == stock.id)) is not None
     verify_state = get_setting(db, "tv_stock_verification", {}) or {}
     verification = {
         "available": bool(verify_state.get("available")),
         "at": verify_state.get("at"),
         **(verify_state.get("symbols") or {}).get(stock.symbol, {}),
     }
+    vstate = verification.get("state")
+    signals = [
+        signal_to_dict(
+            s,
+            stock,
+            reference_date=quote.get("date") if quote and i == 0 else None,
+            max_stale_days=max_stale,
+            verification_state=vstate,
+        )
+        for i, (s, _) in enumerate(hist)
+    ]
+    latest = signals[0] if signals else None
+
+    watched = db.scalar(select(WatchlistItem.id).where(WatchlistItem.stock_id == stock.id)) is not None
 
     # Analysis uses FINAL candles only; the chart also shows the live bar.
     display = prices_df(db, stock.id, final_only=False)

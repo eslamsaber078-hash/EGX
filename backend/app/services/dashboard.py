@@ -11,6 +11,7 @@ from app.services.config_store import get_signal_config, get_setting
 from app.services.market_data import data_end_date, latest_index, latest_quotes
 from app.services.news import news_availability
 from app.services.serializers import signal_to_dict, verification_status
+from app.services.verification import verification_state_of
 
 
 def latest_signals(db: Session) -> list[tuple[Signal, Stock]]:
@@ -62,7 +63,14 @@ def dashboard_payload(db: Session) -> dict:
     items = []
     for sig, stock in pairs:
         q = quotes.get(stock.id)
-        item = signal_to_dict(sig, stock, reference_date=q.get("date") if q else None, max_stale_days=max_stale)
+        vstate = verification_state_of(verification, stock.symbol)
+        item = signal_to_dict(
+            sig,
+            stock,
+            reference_date=q.get("date") if q else None,
+            max_stale_days=max_stale,
+            verification_state=vstate,
+        )
         if q:
             item["change_pct"] = q["change_pct"]
             item["volume"] = q["volume"]
