@@ -1,8 +1,9 @@
-"""Historical quality assessment for chronological OHLCV data (Phase 1.1-C2).
+"""Historical quality assessment for chronological OHLCV data (Phase 1.1-C3).
 
 Provides per-row quality flags and eligibility masks for research and execution
 decision-making. All decisions use only information available at or before each row.
 """
+
 from __future__ import annotations
 
 import math
@@ -69,6 +70,9 @@ class QualityFlag(str, Enum):
     INVALID_DATE = "INVALID_DATE"
     NEGATIVE_VOLUME = "NEGATIVE_VOLUME"
     MISSING_PROVENANCE = "MISSING_PROVENANCE"
+    # Phase 1.1-C3 additions
+    NON_FINITE_PRICE = "NON_FINITE_PRICE"
+    INVALID_ADJ_FACTOR = "INVALID_ADJ_FACTOR"
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,9 @@ class RowQuality:
     has_adj_factor: bool
     has_missing_session: bool
     extreme_jump_pct: float | None
+    has_non_finite_price: bool
+    has_invalid_adj_factor: bool
+    adj_factor: float | None = None
 
     @property
     def primary_flag(self) -> QualityFlag:
@@ -112,7 +119,7 @@ class RowQuality:
             return QualityFlag.UNKNOWN_CALENDAR
         if self.has_missing_session:
             return QualityFlag.MISSING_OFFICIAL_SESSION
-        if not self.has_raw_prices:
+        if self.adjustment_status == "LEGACY_ADJUSTED":
             return QualityFlag.LEGACY_ADJUSTED_ONLY
         return QualityFlag.CLEAN
 
@@ -143,6 +150,50 @@ class HistoricalQualityResult:
     masks: EligibilityMasks
     summary: dict[str, Any]
     input_preserved: bool = True
+    algorithm_version: str = "v1-hist-qual"
+
+
+def _validate_adj_factor(adj_factor) -> tuple[bool, float | None]:
+    """Validate adj_factor as finite and strictly positive."""
+    if adj_factor is None:
+        return False, None
+    try:
+        f = float(adj_factor)
+    except (TypeError, ValueError):
+        return False, None
+    if not math.isfinite(f):
+        return False, None
+    if f <= 0:
+        return False, None
+    return True, f
+
+
+def _compute_fingerprint(df: pd.DataFrame, calendar_lookup: dict | None, symbol: str | None) -> str:
+    """Compute deterministic input fingerprint."""
+    import hashlib
+    # Hash dates, OHLCV, provenance, symbol, calendar, algorithm version
+    h = hashlib.sha256()
+    # Dates
+    for d in pd.to_datetime(df["date"]):
+        h.update(str(d).encode())
+    # OHLCV
+    for col in ["open", "high", "low", "close", "volume"]:
+        for v in df[col].tolist():
+            h.update(str(v).encode())
+    # Provenance
+    for col in ["adjustment_status", "volume_basis"]:
+        if col in df.columns:
+            for v in df[col].tolist():
+                h.update(str(v).encode())
+    # Calendar
+    if calendar_lookup:
+        for k, v in sorted(calendar_lookup.items()):
+            h.update(str(k).encode())
+            h.update(str(v).encode())
+    # Symbol
+    if symbol:
+        h.update(symbol.encode())
+    return h.hexdigest()[:16]
 
 
 def assess_historical_quality(
@@ -244,28 +295,27 @@ def assess_historical_quality(
     jump_mask = suspect_close_jumps(df_for_suspect, suspect_mask)
 
     # Detect missing official trading sessions between observed dates
-    # We identify gaps > 1 business day where no calendar entry exists
+    # Only flag MISSING_OFFICIAL_SESSION when calendar EXPLICITLY identifies 
+    # an absent date as OFFICIAL_SESSION. UNKNOWN dates must remain unknown.
     missing_session_indices: set[int] = set()
     if n_rows > 1:
         for i in range(1, n_rows):
             prev_date = dates.iloc[i - 1]
             curr_date = dates.iloc[i]
-            day_diff = (curr_date - prev_date).days
             
-            # Check if there are business days between (excluding weekends)
-            # and if calendar doesn't explicitly explain the gap
-            if day_diff > 1:
-                # Check if the gap is explained by calendar
-                gap_explained = False
-                for d in range(1, day_diff):
-                    gap_date = prev_date + pd.Timedelta(days=d)
+            # Check each date between prev_date and curr_date (exclusive)
+            gap_date = prev_date + pd.Timedelta(days=1)
+            while gap_date < curr_date:
+                # Only consider business days (Mon-Fri, 0-4)
+                if gap_date.weekday() < 5:  # Mon=0, Fri=4
                     gap_cal = cal_lookup.get(gap_date, CAL_UNKNOWN)
-                    if gap_cal in (CAL_OFFICIAL_HOLIDAY, CAL_MARKET_SUSPENSION, CAL_PROVIDER_OUTAGE):
-                        gap_explained = True
-                        break
-                if not gap_explained:
-                    # There's a genuine missing session
-                    missing_session_indices.add(i)
+                    # ONLY flag as missing session if calendar EXPLICITLY says OFFICIAL_SESSION
+                    if gap_cal == CAL_OFFICIAL_SESSION:
+                        missing_session_indices.add(i)
+                        break  # One missing session per gap is enough
+                    # If calendar says HOLIDAY/SUSPENSION/OUTAGE, gap is explained
+                    # If calendar says UNKNOWN or not present, we DO NOT infer missing session
+                gap_date += pd.Timedelta(days=1)
 
     # Detect extreme close-to-close jumps independently of suspicious OHLC envelopes
     # Use detect_jumps logic for independent jump detection
@@ -290,6 +340,14 @@ def assess_historical_quality(
         # Get provenance
         adj_status = str(row.get("adjustment_status", "UNKNOWN"))
         vol_basis = str(row.get("volume_basis", "UNKNOWN"))
+
+        # Validate adj_factor as finite and strictly positive - ONLY when present
+        has_adj_factor_col = "adj_factor" in df.columns
+        adj_factor_val = row.get("adj_factor") if has_adj_factor_col else None
+        adj_factor_valid, adj_factor_parsed = _validate_adj_factor(adj_factor_val) if has_adj_factor_col else (False, None)
+        has_invalid_adj_factor = has_adj_factor_col and not adj_factor_valid
+        # has_adj_factor should be True only when column exists AND is valid
+        has_adj_factor = has_adj_factor_col and adj_factor_valid
 
         # Check invalid OHLC using row_problem
         rejection_code, volume_issue, _ = row_problem(
@@ -335,7 +393,7 @@ def assess_historical_quality(
 
         # Check raw prices availability
         has_raw_prices = all(col in df.columns for col in ["raw_open", "raw_high", "raw_low", "raw_close"])
-        has_adj_factor = "adj_factor" in df.columns and pd.notna(row.get("adj_factor"))
+        has_adj_factor_col = "adj_factor" in df.columns
 
         # Build flags with priority order
         # 1. INVALID_OHLC (highest priority - structural corruption)
@@ -343,11 +401,12 @@ def assess_historical_quality(
         # 3. ABNORMAL_JUMP / extreme_jump (price jumps)
         # 4. ZERO_VOLUME / NEGATIVE_VOLUME (volume issues)
         # 5. UNKNOWN_VOLUME_BASIS (missing provenance)
-        # 6. MISSING_OFFICIAL_SESSION (gap in calendar)
+        # 6. MISSING_OFFICIAL_SESSION (gap in calendar, only when explicitly OFFICIAL_SESSION missing)
         # 7. UNKNOWN_CALENDAR (no calendar info)
         # 8. LEGACY_ADJUSTED_ONLY (no raw prices)
-        # 9. MISSING_PROVENANCE (missing columns)
-        # 10. INVALID_OHLC from non-finite prices (lower priority structural)
+        # 9. NON_FINITE_PRICE (non-finite prices)
+        # 10. INVALID_ADJ_FACTOR (invalid adjustment factor)
+        # 11. MISSING_PROVENANCE (missing columns)
         
         flags: set[QualityFlag] = set()
         
@@ -378,18 +437,30 @@ def assess_historical_quality(
         if has_missing_provenance:
             flags.add(QualityFlag.MISSING_PROVENANCE)
         
-        # Session issues
-        if has_missing_session:
+        # Session issues - ONLY flag MISSING_OFFICIAL_SESSION when calendar explicitly shows OFFICIAL_SESSION missing
+        # UNKNOWN dates must remain unknown, never infer official missing sessions from calendar gaps alone
+        if has_missing_session and cal_status == CAL_OFFICIAL_SESSION:
             flags.add(QualityFlag.MISSING_OFFICIAL_SESSION)
+        # If calendar is UNKNOWN, we do NOT infer missing_session - it stays UNKNOWN
+        # If calendar is a specific status (SESSION, HOLIDAY, etc.), missing_session is already handled above
         
         # Calendar status - UNKNOWN is less severe than verified missing
         if cal_status == CAL_UNKNOWN:
             flags.add(QualityFlag.UNKNOWN_CALENDAR)
-        # Note: verified missing sessions (holiday/suspension/outage) handled via has_missing_session
+        # Note: verified missing sessions (holiday/suspension/outage) handled via has_missing_session above
+        # But only if cal_status is not UNKNOWN
         
         # Raw prices availability
         if adj_status == "LEGACY_ADJUSTED":
             flags.add(QualityFlag.LEGACY_ADJUSTED_ONLY)
+        
+        # Non-finite prices (Phase 1.1-C3)
+        if has_non_finite_price:
+            flags.add(QualityFlag.NON_FINITE_PRICE)
+        
+        # Invalid adj_factor (Phase 1.1-C3)
+        if has_invalid_adj_factor:
+            flags.add(QualityFlag.INVALID_ADJ_FACTOR)
 
         row_qualities.append(RowQuality(
             index=i,
@@ -407,16 +478,19 @@ def assess_historical_quality(
             envelope_violation_pct=envelope_viol,
             close_jump_pct=close_jump,
             has_raw_prices=has_raw_prices,
-            has_adj_factor=has_adj_factor,
+            has_adj_factor=adj_factor_valid,
             has_missing_session=has_missing_session,
             extreme_jump_pct=extreme_jump_pct,
+            has_non_finite_price=has_non_finite_price,
+            has_invalid_adj_factor=has_invalid_adj_factor,
+            adj_factor=adj_factor_parsed,
         ))
 
     # Build eligibility masks (forward-looking: each row uses only past/present info)
     masks = _build_eligibility_masks(row_qualities, df)
 
     # Summary statistics
-    summary = _build_summary(row_qualities, df, symbol, masks)
+    summary = _build_summary(row_qualities, df, symbol, masks, _compute_fingerprint(df, calendar_lookup, symbol))
 
     return HistoricalQualityResult(
         rows=row_qualities,
@@ -482,11 +556,16 @@ def _build_eligibility_masks(
         recent_extreme_jumps = sum(extreme_jump_window_20)
 
         # ---- Price-Return Research (adjusted closes) ----
-        # INELIGIBLE: invalid OHLC, LEGACY_ADJUSTED with abnormal/extreme jumps in window
-        # DEGRADED: suspect bars in window, abnormal/extreme jumps in window
-        if rq.is_invalid_ohlc:
+        # INELIGIBLE: invalid OHOC, LEGACY_ADJUSTED with abnormal/extreme jumps in window, non-finite prices, invalid adj_factor
+        # DEGRADED: suspect bars in window, abnormal/extreme jumps in window (without invalid triggers)
+        if rq.is_invalid_ohlc or rq.has_non_finite_price or rq.has_invalid_adj_factor:
             price_return[i] = Eligibility.INELIGIBLE
-            price_return_reasons[i].append("invalid_ohlc")
+            if rq.is_invalid_ohlc:
+                price_return_reasons[i].append("invalid_ohlc")
+            if rq.has_non_finite_price:
+                price_return_reasons[i].append("non_finite_price")
+            if rq.has_invalid_adj_factor:
+                price_return_reasons[i].append("invalid_adj_factor")
         elif rq.adjustment_status == "LEGACY_ADJUSTED" and (recent_jumps > 0 or recent_extreme_jumps > 0):
             price_return[i] = Eligibility.DEGRADED
             price_return_reasons[i].append("legacy_adjusted_with_recent_suspect_jumps")
@@ -498,11 +577,16 @@ def _build_eligibility_masks(
             price_return_reasons[i].append("abnormal_or_extreme_jumps_in_window")
 
         # ---- OHLC and ATR Research ----
-        # INELIGIBLE: invalid OHLC, suspect envelope (range unreliable), extreme jumps
-        # DEGRADED: suspect range bars, abnormal/extreme jumps
-        if rq.is_invalid_ohlc:
+        # INELIGIBLE: invalid OHLC, suspect envelope (range unreliable), extreme jumps, non-finite prices, invalid adj_factor
+        # DEGRADED: suspect range bars, abnormal/extreme jumps (without invalid triggers)
+        if rq.is_invalid_ohlc or rq.has_non_finite_price or rq.has_invalid_adj_factor:
             ohlc_atr[i] = Eligibility.INELIGIBLE
-            ohlc_atr_reasons[i].append("invalid_ohlc")
+            if rq.is_invalid_ohlc:
+                ohlc_atr_reasons[i].append("invalid_ohlc")
+            if rq.has_non_finite_price:
+                ohlc_atr_reasons[i].append("non_finite_price")
+            if rq.has_invalid_adj_factor:
+                ohlc_atr_reasons[i].append("invalid_adj_factor")
         elif QualityFlag.SUSPECT_ENVELOPE in rq.flags:
             ohlc_atr[i] = Eligibility.INELIGIBLE
             ohlc_atr_reasons[i].append("suspect_envelope_range_unreliable")
@@ -544,9 +628,10 @@ def _build_eligibility_masks(
         # - zero/negative volume
         # - suspect bars in window
         # - abnormal/extreme jumps in window
-        # - verified missing sessions (holiday/suspension/outage)
-        # - missing official session (gap in calendar)
-        # - missing provenance
+        # - verified missing sessions (holiday/suspension/outage) - ONLY when calendar explicitly identifies
+        # - missing official session (gap in calendar, ONLY when calendar explicitly shows OFFICIAL_SESSION missing)
+        # - non-finite prices
+        # - invalid adj_factor
         # DEGRADED: any DEGRADED from above without INELIGIBLE triggers
         ineligible_reasons: list[str] = []
         degraded_reasons: list[str] = []
@@ -559,6 +644,8 @@ def _build_eligibility_masks(
         if rq.calendar_status == CAL_UNKNOWN:
             ineligible_reasons.append("unknown_calendar_status")
         if rq.has_missing_session:
+            # Only count as execution-ineligible if calendar explicitly identified it
+            # If calendar is UNKNOWN, missing_session is not set (see flags section)
             ineligible_reasons.append("missing_official_session_between_observed_dates")
         if rq.volume_basis == "UNKNOWN":
             ineligible_reasons.append("unknown_volume_basis")
@@ -568,6 +655,10 @@ def _build_eligibility_masks(
             ineligible_reasons.append("negative_volume")
         if QualityFlag.MISSING_PROVENANCE in rq.flags:
             ineligible_reasons.append("missing_provenance")
+        if QualityFlag.NON_FINITE_PRICE in rq.flags:
+            ineligible_reasons.append("non_finite_price")
+        if QualityFlag.INVALID_ADJ_FACTOR in rq.flags:
+            ineligible_reasons.append("invalid_adj_factor")
 
         # Window issues (propagate invalid observations)
         if recent_invalid_ohlc > 0:
@@ -581,7 +672,7 @@ def _build_eligibility_masks(
         if recent_zero_vol > 0:
             ineligible_reasons.append("zero_volume_sessions_in_window")
 
-        # Calendar status issues
+        # Calendar status issues (only specific known statuses, not UNKNOWN)
         if rq.calendar_status == CAL_OFFICIAL_HOLIDAY:
             ineligible_reasons.append("verified_holiday")
         if rq.calendar_status == CAL_MARKET_SUSPENSION:
@@ -629,6 +720,7 @@ def _build_summary(
     df: pd.DataFrame,
     symbol: str | None,
     masks: EligibilityMasks | None = None,
+    fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Build summary statistics."""
     n = len(row_qualities)
@@ -675,4 +767,5 @@ def _build_summary(
             "volume_basis": df["volume_basis"].value_counts().to_dict()
             if "volume_basis" in df.columns else {},
         },
+        "fingerprint": fingerprint,
     }

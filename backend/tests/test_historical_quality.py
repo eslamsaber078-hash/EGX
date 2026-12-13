@@ -859,5 +859,200 @@ def test_prefix_invariance_with_calendar():
         assert result_full.masks.execution_label[i] == result_prefix.masks.execution_label[i]
 
 
+# ============================================================================
+# 24. Mandatory regression tests per Phase 1.1-C3 requirements
+# ============================================================================
+
+def test_raw_prices_none_flagged():
+    """Missing raw prices should flag LEGACY_ADJUSTED_ONLY."""
+    df = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02"],
+        opens=[100, 100],
+        highs=[101, 101],
+        lows=[99, 99],
+        closes=[101, 101],
+        volumes=[1000, 1000],
+        adj_status=["ADJUSTED", "LEGACY_ADJUSTED"],
+        vol_basis=["SHARES", "SHARES"],
+        include_raw=False,  # No raw prices
+    )
+    calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    
+    # Row 1 should have LEGACY_ADJUSTED_ONLY flag
+    assert QualityFlag.LEGACY_ADJUSTED_ONLY in result.rows[1].flags
+    assert result.rows[1].has_raw_prices is False
+    assert result.masks.execution_label[1] == Eligibility.INELIGIBLE
+
+
+def test_adj_factor_edge_cases():
+    """Test adj_factor validation: zero, negative, NaN, inf all invalid."""
+    import math
+    for adj_val, desc in [(0.0, "zero"), (-1.0, "negative"), (math.nan, "nan"), (math.inf, "inf"), (-math.inf, "-inf")]:
+        df = _frame_with_provenance(
+            dates=["2026-01-01", "2026-01-02"],
+            opens=[100, 100],
+            highs=[101, 101],
+            lows=[99, 99],
+            closes=[101, 101],
+            volumes=[1000, 1000],
+            adj_status=["ADJUSTED", "ADJUSTED"],
+            vol_basis=["SHARES", "SHARES"],
+        )
+        df.loc[1, "adj_factor"] = adj_val
+        calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
+        result = assess_historical_quality(df, calendar_lookup=calendar)
+        
+        assert result.rows[1].has_invalid_adj_factor is True, f"{desc}: has_invalid_adj_factor should be True"
+        assert QualityFlag.INVALID_ADJ_FACTOR in result.rows[1].flags, f"{desc}: INVALID_ADJ_FACTOR flag missing"
+        assert result.masks.price_return[1] == Eligibility.INELIGIBLE, f"{desc}: price_return should be INELIGIBLE"
+        assert result.masks.ohlc_atr[1] == Eligibility.INELIGIBLE, f"{desc}: ohlc_atr should be INELIGIBLE"
+
+
+def test_unknown_calendar_gaps_vs_explicit_missing_sessions():
+    """UNKNOWN calendar gaps should NOT infer missing sessions; only explicit OFFICIAL_SESSION."""
+    df = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02", "2026-01-05"],  # Skip Mon Jan 6 (weekend Fri/Mon)
+        opens=[100, 100, 100],
+        highs=[101, 101, 101],
+        lows=[99, 99, 99],
+        closes=[100, 100, 100],
+        volumes=[1000, 1000, 1000],
+        adj_status=["ADJUSTED"]*3,
+        vol_basis=["SHARES"]*3,
+    )
+    # Calendar only has SESSION for observed dates; Jan 6 is NOT in calendar (defaults to UNKNOWN)
+    calendar = {
+        pd.Timestamp("2026-01-01"): CAL["SESSION"],
+        pd.Timestamp("2026-01-02"): CAL["SESSION"],
+        pd.Timestamp("2026-01-05"): CAL["SESSION"],
+        # Jan 6 intentionally absent -> defaults to UNKNOWN
+    }
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    
+    # Row 2 (Jan 5): calendar_status is SESSION (explicitly in calendar),
+    # not UNKNOWN. No gap between Jan 2 and Jan 5 since Jan 3-4 are weekends.
+    assert result.rows[2].calendar_status == CAL["SESSION"]
+    assert QualityFlag.UNKNOWN_CALENDAR not in result.rows[2].flags
+    assert QualityFlag.MISSING_OFFICIAL_SESSION not in result.rows[2].flags
+    assert result.rows[2].has_missing_session is False
+    
+    # Test: explicit OFFICIAL_SESSION gap between observed dates should flag
+    # Observed: Jan 1 (Thu), Jan 2 (Fri), Jan 6 (Tue), Jan 7 (Wed)
+    # Calendar: Jan 5 (Mon) is OFFICIAL_SESSION but NOT in observed data
+    df4 = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02", "2026-01-06", "2026-01-07"],
+        opens=[100, 100, 100, 100],
+        highs=[101, 101, 101, 101],
+        lows=[99, 99, 99, 99],
+        closes=[100, 100, 100, 100],
+        volumes=[1000, 1000, 1000, 1000],
+        adj_status=["ADJUSTED"]*4,
+        vol_basis=["SHARES"]*4,
+    )
+    calendar_explicit = {
+        pd.Timestamp("2026-01-01"): CAL["SESSION"],  # Thu
+        pd.Timestamp("2026-01-02"): CAL["SESSION"],  # Fri
+        pd.Timestamp("2026-01-03"): CAL["HOLIDAY"],  # Sat - holiday, explains gap
+        pd.Timestamp("2026-01-04"): CAL["HOLIDAY"],  # Sun - holiday
+        pd.Timestamp("2026-01-05"): CAL["SESSION"],  # Mon - OFFICIAL SESSION but missing from data!
+        pd.Timestamp("2026-01-06"): CAL["SESSION"],  # Tue - observed
+        pd.Timestamp("2026-01-07"): CAL["SESSION"],  # Wed - observed
+    }
+    result3 = assess_historical_quality(df4, calendar_lookup=calendar_explicit)
+    
+    # Row 2 (Jan 6) should have MISSING_OFFICIAL_SESSION because calendar explicitly 
+    # identifies Jan 5 as OFFICIAL_SESSION between observed dates (Jan 2 and Jan 6)
+    assert QualityFlag.MISSING_OFFICIAL_SESSION in result3.rows[2].flags
+    assert result3.rows[2].has_missing_session is True
+    
+    # Row 3 (Jan 7) - no gap between Jan 6 and Jan 7
+    assert QualityFlag.MISSING_OFFICIAL_SESSION not in result3.rows[3].flags
+
+
+def test_mixed_holiday_missing_session_gaps():
+    """Mixed holiday and genuine missing session gaps should be handled correctly."""
+    # Jan 1 (Thu) - SESSION
+    # Jan 2 (Fri) - SESSION
+    # Jan 5 (Mon) - HOLIDAY (explained gap)
+    # Jan 6 (Tue) - missing SESSION (unexplained)
+    # Jan 7 (Wed) - SESSION
+    df = _frame_with_provenance(
+        dates=["2026-01-01", "2026-01-02", "2026-01-05", "2026-01-07"],
+        opens=[100, 100, 100, 100],
+        highs=[101, 101, 101, 101],
+        lows=[99, 99, 99, 99],
+        closes=[100, 100, 100, 100],
+        volumes=[1000, 1000, 1000, 1000],
+        adj_status=["ADJUSTED"]*4,
+        vol_basis=["SHARES"]*4,
+    )
+    calendar = {
+        pd.Timestamp("2026-01-01"): CAL["SESSION"],  # Thu
+        pd.Timestamp("2026-01-02"): CAL["SESSION"],  # Fri
+        pd.Timestamp("2026-01-03"): CAL["HOLIDAY"],  # Sat - holiday
+        pd.Timestamp("2026-01-04"): CAL["HOLIDAY"],  # Sun - holiday
+        pd.Timestamp("2026-01-05"): CAL["HOLIDAY"],  # Mon - holiday
+        pd.Timestamp("2026-01-06"): CAL["SESSION"],  # Tue - OFFICIAL SESSION but missing from data!
+        pd.Timestamp("2026-01-07"): CAL["SESSION"],  # Wed
+    }
+    result = assess_historical_quality(df, calendar_lookup=calendar)
+    
+    # Row 2 (Jan 5) - HOLIDAY: gap explained by calendar, no MISSING_OFFICIAL_SESSION
+    assert QualityFlag.MISSING_OFFICIAL_SESSION not in result.rows[2].flags
+    assert result.rows[2].calendar_status == CAL["HOLIDAY"]
+    
+    # Row 3 (Jan 7) - after missing Tue session: should have MISSING_OFFICIAL_SESSION
+    assert QualityFlag.MISSING_OFFICIAL_SESSION in result.rows[3].flags
+    assert result.rows[3].has_missing_session is True
+    assert result.masks.execution_label[3] == Eligibility.INELIGIBLE
+
+
+def test_changed_ohlcv_with_identical_dates_counts_fingerprint_changes():
+    """Fingerprint should change when OHLCV values change, even with same dates/counts."""
+    df1 = _base_frame_minimal(10)
+    df2 = _base_frame_minimal(10)
+    df2.loc[5, "close"] = 150.0  # Change one price
+    
+    calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df1["date"]}
+    
+    result1 = assess_historical_quality(df1, calendar_lookup=calendar, symbol="TEST")
+    result2 = assess_historical_quality(df2, calendar_lookup=calendar, symbol="TEST")
+    
+    assert result1.summary["fingerprint"] != result2.summary["fingerprint"]
+
+
+def test_changed_calendar_with_identical_prices_fingerprint_changes():
+    """Fingerprint should change when calendar changes, even with identical prices."""
+    df = _base_frame_minimal(10)
+    calendar1 = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
+    calendar2 = calendar1.copy()
+    calendar2[pd.Timestamp("2026-01-05")] = CAL["HOLIDAY"]  # Change one calendar entry
+    
+    result1 = assess_historical_quality(df, calendar_lookup=calendar1, symbol="TEST")
+    result2 = assess_historical_quality(df, calendar_lookup=calendar2, symbol="TEST")
+    
+    assert result1.summary["fingerprint"] != result2.summary["fingerprint"]
+
+
+def test_fingerprint_validation_rejects_changed_input():
+    """quality_result should be rejected when any relevant input changed."""
+    df = _base_frame_minimal(10)
+    calendar = {pd.Timestamp(d): CAL["SESSION"] for d in df["date"]}
+    
+    # Get quality result from original data
+    quality_result = assess_historical_quality(df, calendar_lookup=calendar, symbol="TEST")
+    
+    # Now change the input data
+    df_changed = df.copy()
+    df_changed.loc[5, "close"] = 150.0
+    
+    # Should raise ValueError on fingerprint mismatch
+    from app.analysis.historical_features import compute_historical_features
+    import pytest
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        compute_historical_features(df_changed, calendar_lookup=calendar, symbol="TEST", quality_result=quality_result)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

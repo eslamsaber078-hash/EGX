@@ -4,6 +4,7 @@ Computes per-row features using vectorized operations with rolling windows,
 respecting warm-up requirements and quality masks from historical_quality.
 All decisions use only information available at or before each row.
 """
+
 from __future__ import annotations
 
 import math
@@ -30,7 +31,7 @@ from app.analysis.historical_quality import (
     assess_historical_quality,
 )
 
-FEATURE_VERSION = "v1-hist"
+FEATURE_VERSION = "v2-hist"  # Bumped due to calculation semantics changes
 MIN_WARMUP_BARS = 60
 
 
@@ -48,6 +49,8 @@ class RowFeatures:
     index: int
     date: pd.Timestamp
     values: dict[str, float | None]
+    diagnostic_values: dict[str, float | None]  # Absolute price-dependent diagnostic values
+    predictive_values: dict[str, float | None]  # Normalized cross-stock predictive features
     quality: dict[str, FeatureQuality]
     eligibility: dict[str, str]  # research/execution eligibility per mask
     exclusion_reasons: list[str]
@@ -61,6 +64,7 @@ class HistoricalFeaturesResult:
     min_warmup_bars: int
     summary: dict[str, Any]
     input_preserved: bool = True
+    fingerprint: str | None = None
 
 
 def _num(value, digits: int = 6) -> float | None:
@@ -100,6 +104,35 @@ def _distance_from_high_low_series(close: pd.Series, high: pd.Series, low: pd.Se
     dist_from_high = ((close / rolling_high - 1.0) * 100.0).where(rolling_high > 0)
     dist_from_low = ((close / rolling_low - 1.0) * 100.0).where(rolling_low > 0)
     return dist_from_high, dist_from_low
+
+
+def _segmented_indicator(close: pd.Series, quality_result: HistoricalQualityResult, 
+                         indicator_func, *args, **kwargs) -> pd.Series:
+    """
+    Compute indicator with segmentation at invalid observations.
+    Resets indicator at each invalid/eligible boundary.
+    """
+    n = len(close)
+    result = pd.Series([None] * n, index=close.index)
+    
+    # Find segment boundaries: invalid OHLC, missing sessions, extreme jumps
+    segment_starts = [0]
+    for i, rq in enumerate(quality_result.rows):
+        if i == 0:
+            continue
+        if rq.is_invalid_ohlc or rq.has_missing_session or rq.has_non_finite_price:
+            segment_starts.append(i)
+    
+    # Add end boundary
+    segment_ends = segment_starts[1:] + [n]
+    
+    for start, end in zip(segment_starts, segment_ends):
+        segment = close.iloc[start:end]
+        if len(segment) > 0:
+            segment_result = indicator_func(segment, *args, **kwargs)
+            result.iloc[start:end] = segment_result.values
+    
+    return result
 
 
 def compute_historical_features(
@@ -142,7 +175,7 @@ def compute_historical_features(
     if quality_result is None:
         quality_result = assess_historical_quality(df, calendar_lookup=calendar_lookup, symbol=symbol)
     else:
-        # Validate supplied quality_result against input
+        # Validate supplied quality_result against input - reject if ANY relevant value changed
         if len(quality_result.rows) != len(df):
             raise ValueError(f"quality_result row count ({len(quality_result.rows)}) does not match input df ({len(df)})")
         # Validate dates match
@@ -152,6 +185,11 @@ def compute_historical_features(
         # Validate symbol if provided
         if symbol and quality_result.summary.get("symbol") and quality_result.summary["symbol"] != symbol:
             raise ValueError(f"quality_result symbol ({quality_result.summary['symbol']}) does not match input ({symbol})")
+        # Validate fingerprint - reject if any relevant price/volume/provenance/calendar changed
+        from app.analysis.historical_quality import _compute_fingerprint
+        current_fingerprint = _compute_fingerprint(df, calendar_lookup, symbol)
+        if quality_result.summary.get("fingerprint") != current_fingerprint:
+            raise ValueError("quality_result fingerprint mismatch: input data has changed")
 
     n = len(df)
     if n == 0:
@@ -243,13 +281,7 @@ def compute_historical_features(
     # Jump mask
     jump_mask = suspect_close_jumps(ind, suspect_mask)
 
-    # Rolling counts for quality context (vectorized)
-    suspect_rolling_60 = suspect_mask.rolling(window=60, min_periods=1).sum()
-    suspect_rolling_15 = suspect_mask.rolling(window=15, min_periods=1).sum()
-    jump_rolling_20 = jump_mask.rolling(window=20, min_periods=1).sum()
-    jump_rolling_60 = jump_mask.rolling(window=60, min_periods=1).sum()
-
-    # Rolling counts for quality context (vectorized)
+    # Rolling counts for quality context (vectorized) - DEDUPLICATED
     suspect_rolling_60 = suspect_mask.rolling(window=60, min_periods=1).sum()
     suspect_rolling_15 = suspect_mask.rolling(window=15, min_periods=1).sum()
     jump_rolling_20 = jump_mask.rolling(window=20, min_periods=1).sum()
@@ -266,9 +298,17 @@ def compute_historical_features(
         price_return_elig = quality_result.masks.price_return[i].value
         ohlc_atr_elig = quality_result.masks.ohlc_atr[i].value
 
-        # Collect feature values
-        values = {
+        # Collect diagnostic (absolute price-dependent) values
+        diagnostic_values = {
             "close": _num(close.iloc[i]),
+            "atr14": _num(atr14.iloc[i]),
+            "macd": _num(macd_line.iloc[i]),
+            "macd_signal": _num(macd_signal.iloc[i]),
+            "macd_hist": _num(macd_hist.iloc[i]),
+        }
+
+        # Collect predictive (normalized cross-stock) feature values
+        predictive_values = {
             "return_1": _num(return_1.iloc[i]),
             "return_3": _num(return_3.iloc[i]),
             "return_5": _num(return_5.iloc[i]),
@@ -280,10 +320,6 @@ def compute_historical_features(
             "ema50_ratio": _num(ema50_ratio.iloc[i]),
             "ema200_ratio": _num(ema200_ratio.iloc[i]),
             "rsi14": _num(rsi14.iloc[i]),
-            "macd": _num(macd_line.iloc[i]),
-            "macd_signal": _num(macd_signal.iloc[i]),
-            "macd_hist": _num(macd_hist.iloc[i]),
-            "atr14": _num(atr14.iloc[i]),
             "atr_pct": _num(atr_pct.iloc[i]),
             "rolling_vol_20": _num(rolling_vol_20.iloc[i]),
             "bb_width_pct": _num(bb_width_pct.iloc[i]),
@@ -294,6 +330,9 @@ def compute_historical_features(
             "dist_from_resistance": _num(dist_from_resistance.iloc[i]),
             "dist_from_support": _num(dist_from_support.iloc[i]),
         }
+
+        # Merge for backward compatibility
+        values = {**diagnostic_values, **predictive_values}
 
         # Determine per-feature quality
         quality: dict[str, FeatureQuality] = {}
@@ -339,6 +378,13 @@ def compute_historical_features(
                              "drawdown", "dist_from_high_60", "dist_from_low_60",
                              "dist_from_resistance", "dist_from_support"):
                     quality[name] = FeatureQuality.INELIGIBLE
+
+        # IMPORTANT: Every predictive feature marked MISSING or INELIGIBLE MUST have value None
+        # Set predictive values to None when quality is MISSING or INELIGIBLE
+        for name, val in predictive_values.items():
+            if quality.get(name) in (FeatureQuality.MISSING, FeatureQuality.INELIGIBLE):
+                predictive_values[name] = None
+                values[name] = None
 
         # Eligibility summary
         eligibility = {
@@ -388,6 +434,8 @@ def compute_historical_features(
             index=i,
             date=date_val,
             values=values,
+            diagnostic_values=diagnostic_values,
+            predictive_values=predictive_values,
             quality=quality,
             eligibility=eligibility,
             exclusion_reasons=exclusion_reasons,
@@ -406,6 +454,10 @@ def compute_historical_features(
             q = r.quality.get(name, FeatureQuality.MISSING).value
             dist[q] = dist.get(q, 0) + 1
         feature_quality_dist[name] = dist
+
+    # Compute fingerprint for validation
+    from app.analysis.historical_quality import _compute_fingerprint
+    fingerprint = _compute_fingerprint(df, calendar_lookup, symbol)
 
     summary = {
         "symbol": symbol,
@@ -428,4 +480,5 @@ def compute_historical_features(
         min_warmup_bars=MIN_WARMUP_BARS,
         summary=summary,
         input_preserved=True,
+        fingerprint=fingerprint,
     )
