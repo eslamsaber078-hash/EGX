@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -23,10 +23,12 @@ from app.models.entities import (
     IndexDaily,
     PriceDaily,
     Stock,
+    TradingCalendar,
 )
 from app.services import tv_feed
 from app.services.config_store import set_setting
 from app.services.data_quality import clean_frame
+from app.services.execution import candle_execution_grade, official_session_dates
 from app.services.news import sync_news
 from app.services.trading_calendar import cairo_today, record_evidence
 from app.services.verification import (
@@ -171,6 +173,11 @@ def _secondary_feed(db: Session, stocks: list[Stock], stats: dict) -> None:
         return
 
     observed_at = datetime.now(timezone.utc)
+    today = cairo_today()
+    # Session alignment is only accepted from an explicitly verified calendar.
+    verified_sessions = official_session_dates(
+        db, today - timedelta(days=45), today + timedelta(days=7)
+    )
     verified = 0
     mismatches: list[dict] = []
     missing: list[str] = []
@@ -211,7 +218,9 @@ def _secondary_feed(db: Session, stocks: list[Stock], stats: dict) -> None:
             state_counts[UNAVAILABLE] += 1
             continue
 
-        session_dt = _epoch_to_utc(quote.get("time")) or _epoch_to_utc(quote.get("update_time"))
+        # Never substitute ``update_time`` for a missing session ``time``: the
+        # delivery timestamp is not an exchange session timestamp.
+        session_dt = _epoch_to_utc(quote.get("time"))
         secondary_session_date = _cairo_date(session_dt)
         secondary_update_time = _epoch_to_utc(quote.get("update_time"))
 
@@ -226,6 +235,7 @@ def _secondary_feed(db: Session, stocks: list[Stock], stats: dict) -> None:
             secondary_session_date=secondary_session_date,
             secondary_update_time=secondary_update_time,
             observed_at=observed_at,
+            verified_sessions=verified_sessions,
             tolerance=_VERIFY_TOLERANCE,
         )
         result["update_mode"] = quote.get("update_mode")
@@ -299,7 +309,8 @@ def _secondary_feed(db: Session, stocks: list[Stock], stats: dict) -> None:
             meta = meta_by_code.get(code)
             if meta is None:
                 continue
-            idx_dt = _epoch_to_utc(values.get("time")) or _epoch_to_utc(values.get("update_time"))
+            # No update_time substitution for a missing session ``time``.
+            idx_dt = _epoch_to_utc(values.get("time"))
             write_date = resolve_index_write_date(
                 index_session_date=_cairo_date(idx_dt), today=today
             )
@@ -658,7 +669,7 @@ def prices_df(db: Session, stock_id: int, limit: int | None = None, *, final_onl
 
 
 def latest_quotes(db: Session, stock_ids: list[int]) -> dict[int, dict]:
-    """Return last close and previous close for each stock in one query."""
+    """Return last close, previous close and execution provenance per stock."""
     if not stock_ids:
         return {}
     ranked = (
@@ -666,8 +677,14 @@ def latest_quotes(db: Session, stock_ids: list[int]) -> dict[int, dict]:
             PriceDaily.stock_id,
             PriceDaily.date,
             PriceDaily.close,
+            PriceDaily.raw_close,
+            PriceDaily.adj_factor,
+            PriceDaily.adjustment_status,
+            PriceDaily.volume_basis,
             PriceDaily.volume,
             PriceDaily.status,
+            PriceDaily.source,
+            PriceDaily.is_demo,
             func.row_number()
             .over(partition_by=PriceDaily.stock_id, order_by=PriceDaily.date.desc())
             .label("rn"),
@@ -682,27 +699,74 @@ def latest_quotes(db: Session, stock_ids: list[int]) -> dict[int, dict]:
         .subquery()
     )
     rows = db.execute(
-        select(ranked.c.stock_id, ranked.c.date, ranked.c.close, ranked.c.volume, ranked.c.status, ranked.c.rn)
+        select(
+            ranked.c.stock_id,
+            ranked.c.date,
+            ranked.c.close,
+            ranked.c.raw_close,
+            ranked.c.adj_factor,
+            ranked.c.adjustment_status,
+            ranked.c.volume_basis,
+            ranked.c.volume,
+            ranked.c.status,
+            ranked.c.source,
+            ranked.c.is_demo,
+            ranked.c.rn,
+        )
         .where(ranked.c.rn <= 2)
         .order_by(ranked.c.stock_id, ranked.c.rn)
     ).all()
     grouped: dict[int, list] = {}
-    for sid, pdate, close, volume, status, _rn in rows:
-        grouped.setdefault(int(sid), []).append((pdate, close, volume, status))
+    for row in rows:
+        grouped.setdefault(int(row.stock_id), []).append(row)
+
+    latest_dates = {series[0].date for series in grouped.values() if series}
+    calendar: dict = {}
+    if latest_dates:
+        calendar = dict(
+            db.execute(
+                select(TradingCalendar.date, TradingCalendar.status).where(
+                    TradingCalendar.date.in_(latest_dates)
+                )
+            ).all()
+        )
+
     out: dict[int, dict] = {}
     for sid, series in grouped.items():
         latest = series[0]
         prev = series[1] if len(series) > 1 else latest
+        grade = candle_execution_grade(
+            {
+                "status": latest.status,
+                "close": latest.close,
+                "raw_close": latest.raw_close,
+                "adj_factor": latest.adj_factor,
+                "adjustment_status": latest.adjustment_status,
+                "volume_basis": latest.volume_basis,
+                "volume": latest.volume,
+                "calendar_status": calendar.get(latest.date),
+                "source": latest.source,
+                "is_demo": latest.is_demo,
+            }
+        )
         out[sid] = {
-            "close": float(latest[1]),
-            "prev_close": float(prev[1]),
-            "change_pct": round((float(latest[1]) / float(prev[1]) - 1) * 100, 2)
-            if float(prev[1])
+            "close": float(latest.close),
+            "prev_close": float(prev.close),
+            "change_pct": round((float(latest.close) / float(prev.close) - 1) * 100, 2)
+            if float(prev.close)
             else 0.0,
-            "volume": int(latest[2]),
-            "date": latest[0],
-            "status": latest[3],
-            "provisional": latest[3] == CANDLE_PROVISIONAL,
+            "volume": int(latest.volume),
+            "date": latest.date,
+            "status": latest.status,
+            "provisional": latest.status == CANDLE_PROVISIONAL,
+            "is_final": latest.status == CANDLE_FINAL,
+            "raw_close": latest.raw_close,
+            "adj_factor": latest.adj_factor,
+            "adjustment_status": latest.adjustment_status,
+            "volume_basis": latest.volume_basis,
+            "calendar_status": calendar.get(latest.date),
+            "execution_grade": grade["execution_grade"],
+            "execution_block_reasons": grade["execution_block_reasons"],
         }
     return out
 

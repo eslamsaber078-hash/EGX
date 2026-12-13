@@ -20,7 +20,7 @@ from app.services.dashboard import latest_signals
 from app.services.freshness import signal_state
 from app.services.market_data import data_end_date, latest_index, latest_quotes
 from app.services.news import news_availability
-from app.services.verification import ALL_STATES, MISMATCH, UNAVAILABLE, VERIFIED
+from app.services.verification import consumption_state
 
 SENTIMENT_AR = {"positive": "إيجابية", "negative": "سلبية", "neutral": "محايدة"}
 IMPACT_AR = {"high": "عالية", "medium": "متوسطة", "low": "منخفضة"}
@@ -40,19 +40,20 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat()
 
 
-def _verification_entry(verification: dict, symbol: str) -> dict:
+def _verification_entry(verification: dict, symbol: str, reference_date=None) -> dict:
     entry = (verification.get("symbols") or {}).get(symbol) or {}
-    state = entry.get("state")
-    if state not in ALL_STATES:
-        ok = entry.get("ok")
-        state = VERIFIED if ok is True else (MISMATCH if ok is False else UNAVAILABLE)
+    consumed = consumption_state(verification, symbol, reference_date=reference_date)
     return {
         "available": bool(verification.get("available")),
         "ok": entry.get("ok"),
-        "reason": entry.get("reason"),
-        "state": state,
+        "reason": consumed.get("reason"),
+        "state": consumed["state"],
+        "state_ar": consumed.get("state_ar"),
+        "reference_verified": consumed["reference_verified"],
+        # Reference verification never authorises execution on its own.
+        "execution_eligible": False,
         "deviation_pct": entry.get("deviation_pct"),
-        "execution_eligible": state == VERIFIED,
+        "report_age_minutes": consumed.get("report_age_minutes"),
         "at": verification.get("at"),
         "provider": verification.get("provider") or "tradingview",
     }
@@ -200,15 +201,21 @@ def _sources(
         }
     ]
     if verification.get("available"):
-        if verification.get("ok") is True:
-            detail = "إغلاق آخر جلسة مطابق للمصدر الثاني (TradingView) خلال حد 0.5%."
-        elif verification.get("ok") is False:
+        if verification.get("reference_verified") is True:
+            detail = (
+                "إغلاق آخر جلسة مطابق للمصدر الثاني (TradingView) خلال حد 0.5%، "
+                "وأُعيد التحقق من حداثته ومحاذاة جلسته لحظة القراءة."
+            )
+        elif verification.get("state") == "MISMATCH":
             detail = (
                 "تنبيه: إغلاق آخر جلسة لم يطابق TradingView "
                 f"(فرق {verification.get('deviation_pct', '—')}%)؛ لا يُنصح بالتنفيذ قبل التطابق."
             )
         else:
-            detail = "لا يوجد حكم مطابقة لهذا السهم في آخر دورة تحقق."
+            detail = (
+                "لا يوجد تحقق ساري لهذا السهم: الحالة الحالية "
+                f"{verification.get('state_ar') or 'غير متاحة'}؛ التنفيذ موقوف."
+            )
         sources.append(
             {
                 "kind": "verification",
@@ -370,7 +377,7 @@ def _candidate(
         "trend": signal.trend,
         "data_freshness": signal.data_freshness,
         "signal_at": _iso(signal.created_at),
-        "verified": verification.get("ok"),
+        "verified": verification.get("reference_verified"),
         "verification_available": verification.get("available"),
         "entry_low": signal.entry_low,
         "entry_high": signal.entry_high,
@@ -393,6 +400,7 @@ def _candidate(
             reference_date=quote.get("date") or last_bar,
             max_stale_days=int(config["max_stale_days"]),
             verification_state=verification.get("state"),
+            execution_grade=quote.get("execution_grade") is True,
         ),
         "sources": _sources(
             quote=quote,
@@ -431,16 +439,22 @@ def _market_context(
             sig,
             reference_date=quotes.get(st.id, {}).get("date"),
             max_stale_days=max_stale_days,
-            verification_state=_verification_entry(verification, st.symbol)["state"],
+            verification_state=_verification_entry(
+                verification, st.symbol, reference_date=quotes.get(st.id, {}).get("date")
+            )["state"],
+            execution_grade=quotes.get(st.id, {}).get("execution_grade") is True,
         )
         for sig, st in pairs
     ]
     counts = {
         "monitored": len(pairs),
-        "buy": sum(1 for s, state in zip(pairs, states) if state["actionable"] and s[0].action == "BUY"),
-        "sell": sum(1 for s, state in zip(pairs, states) if state["actionable"] and s[0].action == "SELL"),
+        # Research counts are preserved; execution readiness is reported
+        # separately so a blocked execution never hides a research call.
+        "buy": sum(1 for s, state in zip(pairs, states) if state["research_actionable"] and s[0].action == "BUY"),
+        "sell": sum(1 for s, state in zip(pairs, states) if state["research_actionable"] and s[0].action == "SELL"),
         "hold": sum(1 for state in states if state["state"] == "HOLD"),
         "expired": sum(1 for state in states if state["state"] in ("EXPIRED", "INVALIDATED")),
+        "execution_ready": sum(1 for state in states if state["execution_eligible"]),
     }
     return {
         "direction_ar": direction,
@@ -474,13 +488,14 @@ def _positions_advice(
         close = quote.get("close") or p.avg_price
         value = close * p.quantity
         cost = p.avg_price * p.quantity
-        v_entry = _verification_entry(verification, stock.symbol)
+        v_entry = _verification_entry(verification, stock.symbol, reference_date=quote.get("date"))
         sig_state = (
             signal_state(
                 sig,
                 reference_date=quote.get("date"),
                 max_stale_days=int(config["max_stale_days"]),
                 verification_state=v_entry.get("state"),
+                execution_grade=quote.get("execution_grade") is True,
             )
             if sig is not None
             else None
@@ -530,7 +545,7 @@ def _positions_advice(
                 "execution_eligible": sig_state["execution_eligible"] if sig_state else False,
                 "stop_loss": sig.stop_loss if sig else None,
                 "target1": sig.target1 if sig else None,
-                "verified": v_entry.get("ok"),
+                "verified": v_entry.get("reference_verified"),
                 "action_ar": action_ar,
                 "note_ar": note,
                 "severity": severity,
@@ -564,14 +579,18 @@ def advisor_payload(db: Session, capital: float = 100000.0, risk_pct: float = 1.
             continue
         if sig.entry_low is None or sig.entry_high is None or sig.stop_loss is None:
             continue
-        entry = _verification_entry(verification, stock.symbol)
+        quote = quotes.get(stock.id, {})
+        entry = _verification_entry(verification, stock.symbol, reference_date=quote.get("date"))
         state = signal_state(
             sig,
-            reference_date=quotes.get(stock.id, {}).get("date"),
+            reference_date=quote.get("date"),
             max_stale_days=int(config["max_stale_days"]),
             verification_state=entry["state"],
+            execution_grade=quote.get("execution_grade") is True,
         )
-        if not state["execution_eligible"]:
+        # Keep the research BUY/SELL visible even when execution is blocked;
+        # the candidate payload carries execution_eligible=False and reasons.
+        if not state["research_actionable"]:
             continue
         (buys if sig.action == "BUY" else sells).append((sig, stock, entry))
 

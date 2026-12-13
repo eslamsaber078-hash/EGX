@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import math
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 from app.models.entities import ADJ_RAW
+
+CAIRO = ZoneInfo("Africa/Cairo")
 
 # --- Explicit verification states -------------------------------------------
 VERIFIED = "VERIFIED"
@@ -40,6 +43,9 @@ ALL_STATES = (
 
 DEFAULT_TOLERANCE = 0.005  # 0.5 %
 DEFAULT_MAX_UPDATE_AGE_MINUTES = 30.0
+DEFAULT_MAX_REPORT_AGE_MINUTES = 30.0
+# Kept only for backwards-compatible callers; a calendar gap no longer grants
+# session alignment.  Alignment must be proven by a verified session calendar.
 DEFAULT_MAX_SESSION_GAP_DAYS = 5
 
 STATE_AR = {
@@ -70,21 +76,40 @@ def _aware(value: datetime | None) -> datetime | None:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _as_date(value) -> date | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.date()
-    return value
-
-
 def _round(value, digits: int = 4):
     return None if not _finite(value) else round(float(value), digits)
 
 
 def _iso_date(value) -> str | None:
-    d = _as_date(value)
+    d = _to_date(value)
     return d.isoformat() if d else None
+
+
+def _to_date(value) -> date | None:
+    """Coerce a date/datetime/ISO string to a ``date`` (or None)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_datetime(value) -> datetime | None:
+    """Parse an ISO timestamp (settings are stored as ISO strings)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _aware(value)
+    try:
+        text = str(value).strip().replace("Z", "+00:00")
+        return _aware(datetime.fromisoformat(text))
+    except (TypeError, ValueError):
+        return None
 
 
 def derive_previous_close(close, change_abs):
@@ -136,7 +161,9 @@ def _result(state: str, reason: str, base: dict) -> dict:
         "ok": ok,
         "reason": reason,
         "state_ar": STATE_AR.get(state, ""),
-        "execution_eligible": state == VERIFIED,
+        # Reference-price verification only.  Execution eligibility is decided
+        # separately (see app.services.execution) and never inferred here.
+        "reference_verified": state == VERIFIED,
     }
     out.update(base)
     return out
@@ -154,6 +181,7 @@ def evaluate_verification(
     secondary_session_date,
     secondary_update_time: datetime | None = None,
     observed_at: datetime | None = None,
+    verified_sessions=None,
     tolerance: float = DEFAULT_TOLERANCE,
     max_update_age_minutes: float = DEFAULT_MAX_UPDATE_AGE_MINUTES,
     max_session_gap_days: int = DEFAULT_MAX_SESSION_GAP_DAYS,
@@ -162,7 +190,13 @@ def evaluate_verification(
 
     Precedence (first failing check wins): primary FINAL → secondary reference
     validity → price validity → adjustment basis → timestamp validity →
-    staleness → session alignment → numeric comparison.
+    staleness → **verified session alignment** → numeric comparison.
+
+    ``verified_sessions`` must contain the EGX sessions that are *proven* (for
+    example, dates whose calendar status is ``OFFICIAL_SESSION``).  A calendar
+    gap alone never aligns two sessions: if either date is not verified, or the
+    secondary session is not the next verified session after the primary, the
+    outcome is ``SESSION_UNALIGNED``.
     """
     base = {
         "tolerance_pct": round(float(tolerance) * 100, 3),
@@ -170,6 +204,7 @@ def evaluate_verification(
         "secondary_session_date": _iso_date(secondary_session_date),
         "primary_close": _round(primary_close),
         "secondary_previous_close": _round(secondary_previous_close),
+        "session_alignment_verified": False,
     }
 
     # A provisional / missing primary candle can never be verified.
@@ -208,19 +243,27 @@ def evaluate_verification(
     if age_minutes > float(max_update_age_minutes):
         return _result(STALE, "stale_update_time", base)
 
-    # Session alignment: the secondary's active session must be strictly after
-    # the primary's last completed session, and close enough to assume they
-    # are consecutive.
-    p_date = _as_date(primary_date)
-    s_date = _as_date(secondary_session_date)
+    # Session alignment requires a verified session calendar.  Never infer it
+    # from a <=N-day calendar gap.
+    p_date = _to_date(primary_date)
+    s_date = _to_date(secondary_session_date)
     if p_date is None or s_date is None:
         return _result(SESSION_UNALIGNED, "unknown_session_alignment", base)
-    if s_date <= p_date:
-        return _result(SESSION_UNALIGNED, "secondary_not_ahead_of_primary", base)
-    gap = (s_date - p_date).days
-    base["session_gap_days"] = gap
-    if gap > int(max_session_gap_days):
-        return _result(SESSION_UNALIGNED, "session_gap_too_large", base)
+    base["session_gap_days"] = (s_date - p_date).days
+    sessions = frozenset(
+        d for d in (_to_date(item) for item in (verified_sessions or ())) if d is not None
+    )
+    if not sessions:
+        return _result(SESSION_UNALIGNED, "session_calendar_unverified", base)
+    if p_date not in sessions:
+        return _result(SESSION_UNALIGNED, "primary_not_verified_session", base)
+    if s_date not in sessions:
+        return _result(SESSION_UNALIGNED, "secondary_not_verified_session", base)
+    following = sorted(d for d in sessions if d > p_date)
+    if not following or following[0] != s_date:
+        return _result(SESSION_UNALIGNED, "not_next_verified_session", base)
+    base["session_alignment_verified"] = True
+    base["session_alignment_basis"] = "VERIFIED_SESSION_CALENDAR"
 
     # Only now compare the primary FINAL close to the secondary previous close.
     deviation = abs(value / float(secondary_previous_close) - 1.0)
@@ -230,13 +273,16 @@ def evaluate_verification(
     return _result(MISMATCH, "mismatch", base)
 
 
-def execution_eligible(action: str | None, state: str | None) -> bool:
-    """Only a BUY/SELL with a VERIFIED close may be executed."""
-    return (action or "").upper() in ("BUY", "SELL") and state == VERIFIED
-
-
 def verification_state_of(verification: dict | None, symbol: str) -> str:
-    """Return the explicit state for one symbol, defaulting to UNAVAILABLE."""
+    """Return the stored explicit state for one symbol.
+
+    This is a *storage* helper only: it does not revalidate freshness or
+    session alignment.  Read paths must use :func:`consumption_state`.
+
+    Legacy records that only carry ``ok=True`` are **not** accepted as
+    ``VERIFIED`` because they lack current evidence.  A legacy ``ok=False`` is
+    conservatively kept as ``MISMATCH``.
+    """
     if not verification or not verification.get("available"):
         return UNAVAILABLE
     entry = (verification.get("symbols") or {}).get(symbol)
@@ -245,12 +291,82 @@ def verification_state_of(verification: dict | None, symbol: str) -> str:
     state = entry.get("state")
     if state in ALL_STATES:
         return state
-    ok = entry.get("ok")
-    if ok is True:
-        return VERIFIED
-    if ok is False:
+    if entry.get("ok") is False:
         return MISMATCH
     return UNAVAILABLE
+
+
+def consumption_state(
+    verification: dict | None,
+    symbol: str,
+    *,
+    reference_date=None,
+    today=None,
+    now: datetime | None = None,
+    max_report_age_minutes: float = DEFAULT_MAX_REPORT_AGE_MINUTES,
+) -> dict:
+    """Revalidate a stored verification report at consumption time.
+
+    A stored ``VERIFIED`` is only trusted when all of the following still hold:
+
+    * the report has a parseable timestamp and is not older than
+      ``max_report_age_minutes`` (fail closed otherwise);
+    * it carries explicit proof of verified session alignment
+      (``session_alignment_verified`` from a verified calendar);
+    * its primary date still equals the caller's latest FINAL reference date;
+    * its secondary session is the current Cairo session.
+
+    Legacy entries without an explicit state are never promoted to
+    ``VERIFIED``.
+    """
+    base = {
+        "symbol": symbol,
+        "report_at": (verification or {}).get("at"),
+        "report_age_minutes": None,
+        "session_aligned": False,
+        "session_alignment_verified": False,
+    }
+    if not verification or not verification.get("available"):
+        return _result(UNAVAILABLE, "verification_unavailable", base)
+    entry = (verification.get("symbols") or {}).get(symbol)
+    if not entry:
+        return _result(UNAVAILABLE, "no_symbol_entry", base)
+
+    state = entry.get("state")
+    if state not in ALL_STATES:
+        if entry.get("ok") is False:
+            return _result(MISMATCH, "legacy_mismatch", base)
+        return _result(UNAVAILABLE, "legacy_verdict_without_current_evidence", base)
+    if state != VERIFIED:
+        return _result(state, entry.get("reason") or state.lower(), base)
+
+    now_dt = _aware(now) or datetime.now(timezone.utc)
+    reported = _parse_datetime(verification.get("at"))
+    if reported is None:
+        return _result(UNAVAILABLE, "report_timestamp_missing", base)
+    age = (now_dt - reported).total_seconds() / 60.0
+    base["report_age_minutes"] = round(age, 2)
+    if age < -5.0:
+        return _result(INVALID_DATA, "report_time_in_future", base)
+    if age > float(max_report_age_minutes):
+        return _result(STALE, "stored_report_stale", base)
+
+    if entry.get("session_alignment_verified") is not True:
+        return _result(SESSION_UNALIGNED, "session_alignment_not_verified", base)
+    p_date = _to_date(entry.get("primary_date"))
+    s_date = _to_date(entry.get("secondary_session_date"))
+    if p_date is None or s_date is None:
+        return _result(SESSION_UNALIGNED, "session_dates_missing", base)
+    ref = _to_date(reference_date)
+    if ref is not None and p_date != ref:
+        return _result(SESSION_UNALIGNED, "stored_primary_date_changed", base)
+    today_d = _to_date(today) or datetime.now(CAIRO).date()
+    if s_date != today_d:
+        return _result(SESSION_UNALIGNED, "stored_secondary_session_not_current", base)
+    if s_date <= p_date:
+        return _result(SESSION_UNALIGNED, "secondary_not_after_primary", base)
+    base["session_aligned"] = True
+    return _result(VERIFIED, "match_revalidated", base)
 
 
 def resolve_index_write_date(*, index_session_date, today) -> date | None:
@@ -261,8 +377,8 @@ def resolve_index_write_date(*, index_session_date, today) -> date | None:
     session's date.  Only a session strictly before ``today`` may be written,
     under its own true date.
     """
-    session_date = _as_date(index_session_date)
-    today_date = _as_date(today)
+    session_date = _to_date(index_session_date)
+    today_date = _to_date(today)
     if session_date is None or today_date is None:
         return None
     if session_date >= today_date:

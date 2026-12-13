@@ -4,6 +4,7 @@ from datetime import date, datetime, timezone
 
 from app.models.entities import Notification, Signal, Stock
 from app.services.freshness import signal_state
+from app.services.verification import MISMATCH, VERIFIED, consumption_state
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -15,12 +16,18 @@ def _iso(dt: datetime | None) -> str | None:
 
 
 def verification_status(verification: dict | None, symbol: str) -> bool | None:
-    """True/False when the secondary source has a verdict for this symbol, None if unknown."""
-    if not verification or not verification.get("available"):
-        return None
-    entry = (verification.get("symbols") or {}).get(symbol) or {}
-    ok = entry.get("ok")
-    return None if ok is None else bool(ok)
+    """True only when a stored report still revalidates to ``VERIFIED``.
+
+    Legacy ``ok=True`` records are deliberately *not* reported as verified:
+    they lack current evidence.  ``False`` is returned for an explicit or
+    legacy mismatch, and ``None`` when no trustworthy verdict exists.
+    """
+    state = consumption_state(verification, symbol)["state"]
+    if state == VERIFIED:
+        return True
+    if state == MISMATCH:
+        return False
+    return None
 
 
 def signal_to_dict(
@@ -30,12 +37,14 @@ def signal_to_dict(
     reference_date: date | datetime | None = None,
     max_stale_days: int = 4,
     verification_state: str | None = None,
+    execution_grade: bool | None = None,
 ) -> dict:
     state = signal_state(
         sig,
         reference_date=reference_date,
         max_stale_days=max_stale_days,
         verification_state=verification_state,
+        execution_grade=execution_grade,
     )
     return {
         "id": sig.id,

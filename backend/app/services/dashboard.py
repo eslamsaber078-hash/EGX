@@ -10,8 +10,8 @@ from app.models.entities import Fundamental, NewsItem, Signal, Stock, WatchlistI
 from app.services.config_store import get_signal_config, get_setting
 from app.services.market_data import data_end_date, latest_index, latest_quotes
 from app.services.news import news_availability
-from app.services.serializers import signal_to_dict, verification_status
-from app.services.verification import verification_state_of
+from app.services.serializers import signal_to_dict
+from app.services.verification import consumption_state
 
 
 def latest_signals(db: Session) -> list[tuple[Signal, Stock]]:
@@ -63,31 +63,41 @@ def dashboard_payload(db: Session) -> dict:
     items = []
     for sig, stock in pairs:
         q = quotes.get(stock.id)
-        vstate = verification_state_of(verification, stock.symbol)
+        reference_date = q.get("date") if q else None
+        consumed = consumption_state(verification, stock.symbol, reference_date=reference_date)
         item = signal_to_dict(
             sig,
             stock,
-            reference_date=q.get("date") if q else None,
+            reference_date=reference_date,
             max_stale_days=max_stale,
-            verification_state=vstate,
+            verification_state=consumed["state"],
+            execution_grade=q.get("execution_grade") if q else False,
         )
         if q:
             item["change_pct"] = q["change_pct"]
             item["volume"] = q["volume"]
-        item["verified"] = verification_status(verification, stock.symbol)
+        item["verified"] = consumed["reference_verified"]
+        item["verification_reason"] = consumed.get("reason")
+        item["verification_state_ar"] = consumed.get("state_ar")
         items.append(item)
 
     counts = {
         "monitored": len(items),
-        "buy": sum(1 for i in items if i["actionable"] and i["action"] == "BUY"),
-        "sell": sum(1 for i in items if i["actionable"] and i["action"] == "SELL"),
+        # Research counts stay visible; execution readiness is counted apart.
+        "buy": sum(1 for i in items if i["research_actionable"] and i["action"] == "BUY"),
+        "sell": sum(1 for i in items if i["research_actionable"] and i["action"] == "SELL"),
         "hold": sum(1 for i in items if i["state"] == "HOLD"),
         "expired": sum(1 for i in items if i["state"] == "EXPIRED"),
         "invalidated": sum(1 for i in items if i["state"] == "INVALIDATED"),
+        "execution_ready": sum(1 for i in items if i["execution_eligible"]),
     }
 
     current = [i for i in items if i["state"] in ("ACTIVE", "HOLD")]
-    buy_sorted = sorted([i for i in current if i["actionable"]], key=lambda i: i["total_score"], reverse=True)
+    # Keep research BUY signals visible even when execution is blocked; each
+    # item carries execution_eligible=False plus the blocking reasons.
+    buy_sorted = sorted(
+        [i for i in current if i["research_actionable"]], key=lambda i: i["total_score"], reverse=True
+    )
     best = buy_sorted[:5]
     if len(best) < 5:
         hold_sorted = sorted([i for i in current if i["action"] != "SELL"], key=lambda i: i["total_score"], reverse=True)

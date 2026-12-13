@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.models.entities import Fundamental, Signal, Stock
 from app.services import alerts
 from app.services.config_store import get_setting, get_signal_config, set_setting
+from app.services.execution import latest_final_candle_grade
 from app.services.feature_snapshots import SnapshotError, create_snapshot
 from app.services.forward_evaluation import run_forward_evaluation
 from app.services.market_data import prices_df, sync_market_data
@@ -19,8 +20,7 @@ from app.services.signal_tracking import evaluate_due_outcomes, track_signal
 from app.services.verification import (
     STATE_AR,
     VERIFIED,
-    execution_eligible,
-    verification_state_of,
+    consumption_state,
 )
 from app.signals.engine import build_signal
 
@@ -31,39 +31,64 @@ def _aware(dt: datetime) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _verification_problem(verification: dict, symbol: str) -> dict | None:
+def _verification_problem(verification: dict, symbol: str, reference_date=None) -> dict | None:
     """Return the blocking verification entry, or None when execution-verified.
 
-    Fail closed: an unavailable, stale, invalid, unaligned or mismatched
-    comparison all block execution (only ``VERIFIED`` passes).
+    Fail closed: the stored verdict is revalidated at consumption time
+    (freshness, legacy records, session alignment).  Only a revalidated
+    ``VERIFIED`` reference passes.
     """
-    state = verification_state_of(verification, symbol)
-    if state == VERIFIED:
+    consumed = consumption_state(verification, symbol, reference_date=reference_date)
+    if consumed["state"] == VERIFIED:
         return None
     entry = dict((verification.get("symbols") or {}).get(symbol) or {})
-    entry["state"] = state
-    entry.setdefault("reason", state.lower())
+    entry.update(
+        {
+            "state": consumed["state"],
+            "reason": consumed.get("reason") or consumed["state"].lower(),
+            "state_ar": consumed.get("state_ar"),
+            "reference_verified": consumed.get("reference_verified", False),
+            "report_age_minutes": consumed.get("report_age_minutes"),
+        }
+    )
     return entry
 
 
-def _execution_block_note(state: str) -> str:
+def _execution_block_note(state: str, grade_reasons: list[str] | None = None) -> str:
     reason = STATE_AR.get(state, "تعذّر التحقق من سعر الإغلاق الأخير.")
-    return f"صلاحية التنفيذ موقوفة: {reason} الإشارة البحثية محفوظة كما هي."
+    note = f"صلاحية التنفيذ موقوفة: تحقق المرجع — {reason}"
+    if grade_reasons:
+        note += " بيانات التنفيذ — " + "؛ ".join(grade_reasons) + "."
+    return note + " الإشارة البحثية محفوظة كما هي."
 
 
-def _apply_execution_gate(payload: dict, state: str) -> None:
-    """Annotate execution eligibility without altering the research signal.
+def _apply_execution_gate(
+    payload: dict,
+    state: str,
+    execution_grade: bool,
+    execution_block_reasons: list[str] | None = None,
+) -> None:
+    """Annotate research vs execution eligibility; never alter the research call.
 
-    The research action (BUY/SELL/HOLD) and its plan are preserved for study;
-    only execution eligibility is blocked when verification is not VERIFIED.
-    Missing verification is never turned into an artificial HOLD prediction.
+    Reference verification alone never authorises execution.  Execution also
+    requires an execution-grade candle.  The research action (BUY/SELL/HOLD)
+    and its plan are preserved, and missing evidence is never rewritten into an
+    artificial HOLD.
     """
     action = (payload.get("action") or "").upper()
-    eligible = execution_eligible(action, state)
+    reasons = list(execution_block_reasons or [])
+    eligible = (
+        action in ("BUY", "SELL")
+        and state == VERIFIED
+        and execution_grade is True
+    )
     payload["verification_state"] = state
+    payload["reference_verified"] = state == VERIFIED
+    payload["execution_grade"] = execution_grade is True
+    payload["execution_block_reasons"] = reasons
     payload["execution_eligible"] = eligible
     if action in ("BUY", "SELL") and not eligible:
-        payload["risks"] = ([_execution_block_note(state)] + list(payload.get("risks") or []))[:6]
+        payload["risks"] = ([_execution_block_note(state, reasons)] + list(payload.get("risks") or []))[:6]
 
 
 def _apply(row: Signal, payload: dict, stock: Stock, now: datetime) -> None:
@@ -128,9 +153,18 @@ def generate_signals(db: Session, symbols: list[str] | None = None) -> dict:
                 summary["skipped"] += 1
                 continue
 
-            problem = _verification_problem(verification, stock.symbol)
+            reference_date = None
+            if prices is not None and not prices.empty:
+                reference_date = prices.iloc[-1]["date"]
+            problem = _verification_problem(verification, stock.symbol, reference_date=reference_date)
             verification_state = problem["state"] if problem is not None else VERIFIED
-            _apply_execution_gate(payload, verification_state)
+            grade = latest_final_candle_grade(db, stock.id)
+            _apply_execution_gate(
+                payload,
+                verification_state,
+                grade["execution_grade"],
+                grade["execution_block_reasons"],
+            )
             if payload["action"] != "HOLD" and not payload.get("execution_eligible", False):
                 summary["gated"] += 1
 

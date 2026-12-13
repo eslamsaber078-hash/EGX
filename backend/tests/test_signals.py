@@ -80,7 +80,7 @@ def test_unverified_close_blocks_execution_but_keeps_research_signal():
     problem = _verification_problem(verification, "TEST")
     assert problem is not None
     assert problem["state"] == "MISMATCH"
-    _apply_execution_gate(payload, problem["state"])
+    _apply_execution_gate(payload, problem["state"], False)
     # The research action and its plan are preserved, not rewritten to HOLD.
     assert payload["action"] == "BUY"
     assert payload["entry_low"] == 1.0 and payload["risk_reward"] == 2.0
@@ -89,12 +89,34 @@ def test_unverified_close_blocks_execution_but_keeps_research_signal():
 
 
 def test_verified_allows_execution_and_unavailable_fails_closed():
-    from app.services.pipeline import _verification_problem
+    from datetime import date, datetime, timezone
 
-    assert _verification_problem({"available": True, "symbols": {"TEST": {"state": "VERIFIED", "ok": True}}}, "TEST") is None
+    from app.services.pipeline import _verification_problem
+    from app.services.trading_calendar import cairo_today
+
+    today = cairo_today()
+    report = {
+        "available": True,
+        "at": datetime.now(timezone.utc).isoformat(),
+        "symbols": {
+            "TEST": {
+                "state": "VERIFIED",
+                "ok": True,
+                "session_alignment_verified": True,
+                "primary_date": "2026-12-10",
+                "secondary_session_date": today.isoformat(),
+            }
+        },
+    }
+    assert _verification_problem(report, "TEST", reference_date=date(2026, 12, 10)) is None
     # Fail closed when the secondary provider is unavailable.
     problem = _verification_problem({"available": False, "symbols": {}}, "TEST")
     assert problem is not None and problem["state"] == "UNAVAILABLE"
     # A symbol with no verdict also fails closed.
     problem = _verification_problem({"available": True, "symbols": {}}, "TEST")
+    assert problem is not None and problem["state"] == "UNAVAILABLE"
+    # Legacy ok=True without current evidence is never treated as verified.
+    problem = _verification_problem(
+        {"available": True, "symbols": {"TEST": {"state": "VERIFIED", "ok": True}}}, "TEST"
+    )
     assert problem is not None and problem["state"] == "UNAVAILABLE"

@@ -14,6 +14,7 @@ from app.services.market_data import latest_quotes, prices_df
 from app.services.news import news_availability, score_news
 from app.services.screener import screener, sectors
 from app.services.serializers import signal_to_dict
+from app.services.verification import consumption_state
 
 router = APIRouter()
 
@@ -87,19 +88,27 @@ def stock_detail(symbol: str, db: Session = Depends(get_db)) -> dict:
     quote = latest_quotes(db, [stock.id]).get(stock.id)
     max_stale = int(get_signal_config(db)["max_stale_days"])
     verify_state = get_setting(db, "tv_stock_verification", {}) or {}
+    reference_date = quote.get("date") if quote else None
+    consumed = consumption_state(verify_state, stock.symbol, reference_date=reference_date)
     verification = {
         "available": bool(verify_state.get("available")),
         "at": verify_state.get("at"),
         **(verify_state.get("symbols") or {}).get(stock.symbol, {}),
+        "state": consumed["state"],
+        "state_ar": consumed.get("state_ar"),
+        "reason": consumed.get("reason"),
+        "reference_verified": consumed["reference_verified"],
+        "report_age_minutes": consumed.get("report_age_minutes"),
     }
-    vstate = verification.get("state")
+    vstate = consumed["state"]
     signals = [
         signal_to_dict(
             s,
             stock,
-            reference_date=quote.get("date") if quote and i == 0 else None,
+            reference_date=reference_date if quote and i == 0 else None,
             max_stale_days=max_stale,
             verification_state=vstate,
+            execution_grade=quote.get("execution_grade", False) if quote else False,
         )
         for i, (s, _) in enumerate(hist)
     ]

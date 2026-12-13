@@ -6,8 +6,8 @@ from app.models.entities import Stock
 from app.services.config_store import get_setting, get_signal_config
 from app.services.dashboard import latest_signals
 from app.services.market_data import latest_quotes
-from app.services.serializers import signal_to_dict, verification_status
-from app.services.verification import verification_state_of
+from app.services.serializers import signal_to_dict
+from app.services.verification import consumption_state
 
 
 def sectors(db: Session) -> list[dict]:
@@ -41,16 +41,19 @@ def screener(
     rows = []
     for sig, stock in pairs:
         q = quotes.get(stock.id, {})
+        consumed = consumption_state(verification, stock.symbol, reference_date=q.get("date"))
         item = signal_to_dict(
             sig,
             stock,
             reference_date=q.get("date"),
             max_stale_days=max_stale,
-            verification_state=verification_state_of(verification, stock.symbol),
+            verification_state=consumed["state"],
+            execution_grade=q.get("execution_grade", False),
         )
         item["change_pct"] = q.get("change_pct")
         item["volume"] = q.get("volume")
-        item["verified"] = verification_status(verification, stock.symbol)
+        item["verified"] = consumed["reference_verified"]
+        item["verification_reason"] = consumed.get("reason")
 
         if search:
             needle = search.strip().lower()
@@ -63,9 +66,10 @@ def screener(
             wanted = action.upper()
             if sig.action != wanted:
                 continue
-            # Action filters mean "current opportunities": expired history must
-            # not surface when the user filters by BUY/SELL.
-            if wanted in ("BUY", "SELL") and not item["actionable"]:
+            # Action filters mean "current research opportunities": expired
+            # history must not surface.  Execution eligibility is reported on
+            # each item instead of hiding a valid research action.
+            if wanted in ("BUY", "SELL") and not item["research_actionable"]:
                 continue
         if trend and sig.trend != trend:
             continue

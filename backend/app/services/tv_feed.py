@@ -14,13 +14,17 @@ never presents it as the licensed exchange feed.  The snapshot now also carries
 alignment and provenance instead of guessing.
 
 Rate limits are respected with a small, bounded retry on HTTP 429 that honours
-``Retry-After`` (capped).  No access control is bypassed.
+``Retry-After`` fully (including HTTP-date).  If the server demands a delay
+larger than the total retry budget, the fetch stops and defers instead of
+retrying prematurely.  No access control is bypassed.
 """
 from __future__ import annotations
 
 import logging
 import math
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -75,44 +79,83 @@ INDEX_COLUMNS = [
     "exchange",
 ]
 
-# Bounded rate-limit handling: at most this many retries, each wait capped.
+# Bounded rate-limit handling.  ``RETRY_BUDGET_SECONDS`` is the *total* time we
+# are willing to wait across retries.  A demanded delay above the remaining
+# budget is honoured by deferring, never by retrying early.
 MAX_RETRIES = 2
 DEFAULT_RETRY_DELAY = 1.0
-MAX_RETRY_DELAY = 8.0
+RETRY_BUDGET_SECONDS = 20.0
 
 
-def _parse_retry_after(value) -> float | None:
-    """Parse a Retry-After header expressed in seconds (HTTP-date is ignored)."""
+class RateLimitDeferred(RuntimeError):
+    """Raised when the provider's 429 delay exceeds the retry budget."""
+
+    def __init__(self, retry_after: float, reason: str = "retry_after_exceeds_budget"):
+        self.retry_after = float(retry_after)
+        self.reason = reason
+        super().__init__(
+            f"TradingView rate limit deferred: {reason}; retry_after={self.retry_after:.1f}s"
+        )
+
+
+def _parse_retry_after(value, *, now: datetime | None = None) -> float | None:
+    """Parse a Retry-After header (delta-seconds or HTTP-date) into seconds.
+
+    HTTP-date values are converted relative to ``now`` (UTC).  A date in the
+    past yields ``0``.  Unparseable values return ``None`` so the caller can
+    fall back to exponential backoff.
+    """
     if value is None:
         return None
+    text = str(value).strip()
     try:
-        seconds = float(str(value).strip())
+        seconds = float(text)
     except (TypeError, ValueError):
+        seconds = None
+    if seconds is not None:
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+        return seconds
+
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
         return None
-    if not math.isfinite(seconds) or seconds < 0:
+    if when is None:
         return None
-    return seconds
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    current = now or datetime.now(timezone.utc)
+    return max(0.0, (when - current).total_seconds())
 
 
 def _scan(tickers: list[str], columns: list[str]) -> list[dict]:
     body = {"symbols": {"tickers": tickers, "query": {"types": []}}, "columns": columns}
     attempt = 0
+    waited = 0.0
     while True:
         resp = httpx.post(SCAN_URL, json=body, headers=_HEADERS, timeout=20)
         if resp.status_code == 429:
             retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
             if attempt >= MAX_RETRIES:
-                logger.warning("TradingView rate limited; retries exhausted")
-                resp.raise_for_status()
-            delay = DEFAULT_RETRY_DELAY * (2 ** attempt) if retry_after is None else retry_after
-            delay = min(max(delay, 0.0), MAX_RETRY_DELAY)
+                raise RateLimitDeferred(retry_after or 0.0, "retries_exhausted")
+            delay = (
+                DEFAULT_RETRY_DELAY * (2 ** attempt)
+                if retry_after is None
+                else retry_after
+            )
+            remaining = RETRY_BUDGET_SECONDS - waited
+            if delay > remaining:
+                raise RateLimitDeferred(delay, "retry_after_exceeds_budget")
             logger.warning(
                 "TradingView rate limited (429); waiting %.2fs before retry %d/%d",
                 delay,
                 attempt + 1,
                 MAX_RETRIES,
             )
-            time.sleep(delay)
+            if delay > 0:
+                time.sleep(delay)
+            waited += max(delay, 0.0)
             attempt += 1
             continue
         resp.raise_for_status()

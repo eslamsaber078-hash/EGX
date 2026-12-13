@@ -11,7 +11,7 @@ from app.services.dashboard import latest_signals
 from app.services.freshness import signal_state
 from app.services.market_data import latest_quotes
 from app.services.serializers import signal_to_dict
-from app.services.verification import verification_state_of
+from app.services.verification import consumption_state
 
 router = APIRouter()
 
@@ -35,18 +35,22 @@ def list_signals(
     rows = db.execute(stmt).all()
     max_stale = int(get_signal_config(db)["max_stale_days"])
     verification = get_setting(db, "tv_stock_verification", {})
-    return {
-        "items": [
+    quotes = latest_quotes(db, [st.id for _, st in rows])
+    items = []
+    for s, st in rows:
+        q = quotes.get(st.id, {})
+        consumed = consumption_state(verification, st.symbol, reference_date=q.get("date"))
+        items.append(
             signal_to_dict(
                 s,
                 st,
+                reference_date=q.get("date"),
                 max_stale_days=max_stale,
-                verification_state=verification_state_of(verification, st.symbol),
+                verification_state=consumed["state"],
+                execution_grade=q.get("execution_grade", False),
             )
-            for s, st in rows
-        ],
-        "count": len(rows),
-    }
+        )
+    return {"items": items, "count": len(rows)}
 
 
 @router.get("/signals/latest")
@@ -55,18 +59,21 @@ def latest(db: Session = Depends(get_db)) -> dict:
     quotes = latest_quotes(db, [st.id for _, st in pairs])
     max_stale = int(get_signal_config(db)["max_stale_days"])
     verification = get_setting(db, "tv_stock_verification", {})
-    return {
-        "items": [
+    items = []
+    for s, st in pairs:
+        q = quotes.get(st.id, {})
+        consumed = consumption_state(verification, st.symbol, reference_date=q.get("date"))
+        items.append(
             signal_to_dict(
                 s,
                 st,
-                reference_date=quotes.get(st.id, {}).get("date"),
+                reference_date=q.get("date"),
                 max_stale_days=max_stale,
-                verification_state=verification_state_of(verification, st.symbol),
+                verification_state=consumed["state"],
+                execution_grade=q.get("execution_grade", False),
             )
-            for s, st in pairs
-        ]
-    }
+        )
+    return {"items": items}
 
 
 @router.get("/watchlist")
@@ -83,12 +90,14 @@ def get_watchlist(db: Session = Depends(get_db)) -> dict:
     for w, stock in rows:
         quote = quotes.get(stock.id, {})
         sig = latest_by_stock.get(stock.id)
+        consumed = consumption_state(verification, stock.symbol, reference_date=quote.get("date"))
         state = (
             signal_state(
                 sig,
                 reference_date=quote.get("date"),
                 max_stale_days=max_stale,
-                verification_state=verification_state_of(verification, stock.symbol),
+                verification_state=consumed["state"],
+                execution_grade=quote.get("execution_grade", False),
             )
             if sig is not None
             else None
@@ -104,7 +113,8 @@ def get_watchlist(db: Session = Depends(get_db)) -> dict:
                 "signal_state": state["state"] if state else None,
                 "signal_actionable": state["actionable"] if state else False,
                 "execution_eligible": state["execution_eligible"] if state else False,
-                "verification_state": verification_state_of(verification, stock.symbol),
+                "verification_state": consumed["state"],
+                "verification_reason": consumed.get("reason"),
                 "data_date": state["data_date"] if state else None,
                 "added_at": w.added_at.isoformat(),
             }

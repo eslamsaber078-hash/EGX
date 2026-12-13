@@ -1,13 +1,17 @@
 """One freshness policy for every surface that shows a signal.
 
-Only ACTIVE BUY/SELL signals are actionable.  Expired, invalidated and plain
-HOLD signals stay available for history and audit, but they are labelled and
-never counted as current opportunities.
+Research and execution are separated.  Fresh ACTIVE BUY/SELL signals stay
+research-actionable, while execution additionally requires a revalidated
+``VERIFIED`` reference close and an execution-grade candle.  Expired,
+invalidated and plain HOLD signals stay available for history and audit, but
+are never counted as current opportunities.
 """
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
+
+from app.services.verification import ALL_STATES, UNAVAILABLE, VERIFIED
 
 CAIRO = ZoneInfo("Africa/Cairo")
 
@@ -42,6 +46,7 @@ def signal_state(
     reference_date: date | datetime | None = None,
     max_stale_days: int = 4,
     verification_state: str | None = None,
+    execution_grade: bool | None = None,
 ) -> dict:
     """Classify a stored signal and decide whether it is actionable now.
 
@@ -49,10 +54,15 @@ def signal_state(
     signal; historical rows fall back to the signal's own timestamp so old
     recommendations age out instead of looking current.
 
-    ``verification_state`` (optional) separates *research* actionability
-    (fresh BUY/SELL) from *execution* eligibility: when a state is supplied,
-    execution requires ``VERIFIED`` exactly (fail closed).  When it is omitted,
-    legacy freshness-only behaviour is preserved.
+    Execution is fail-closed and deliberately stricter than research:
+
+    * a missing ``verification_state`` is treated as ``UNAVAILABLE``;
+    * a missing ``execution_grade`` is treated as *not established*;
+    * only a fresh BUY/SELL with ``VERIFIED`` reference verification **and**
+    * ``execution_grade is True`` is execution-eligible.
+
+    The research action is always preserved in ``state``/``research_actionable``;
+    missing evidence is never rewritten into a fake HOLD.
     """
     ref = _as_date(reference_date) or _as_date(signal.created_at)
     age_days = max(0, (_today() - ref).days) if ref else None
@@ -79,10 +89,21 @@ def signal_state(
         reason = "إشارة حديثة ضمن حد الحداثة المعتمد."
 
     research_actionable = state == ACTIVE and action in ("BUY", "SELL")
-    if verification_state is None:
-        execution_ready = research_actionable
-    else:
-        execution_ready = research_actionable and verification_state == "VERIFIED"
+    effective_verification = verification_state if verification_state in ALL_STATES else UNAVAILABLE
+    grade_established = execution_grade is True
+    execution_ready = (
+        research_actionable
+        and effective_verification == VERIFIED
+        and grade_established
+    )
+
+    execution_block_reasons: list[str] = []
+    if not research_actionable:
+        execution_block_reasons.append("not_actionable")
+    if effective_verification != VERIFIED:
+        execution_block_reasons.append("reference_not_verified")
+    if not grade_established:
+        execution_block_reasons.append("execution_grade_not_established")
 
     return {
         "state": state,
@@ -91,7 +112,10 @@ def signal_state(
         "actionable": execution_ready,
         "research_actionable": research_actionable,
         "execution_eligible": execution_ready,
-        "verification_state": verification_state,
+        "reference_verified": effective_verification == VERIFIED,
+        "verification_state": effective_verification,
+        "execution_grade": grade_established,
+        "execution_block_reasons": execution_block_reasons,
         "data_date": ref.isoformat() if ref else None,
         "age_days": age_days,
         "max_stale_days": max_stale_days,
@@ -100,11 +124,17 @@ def signal_state(
 
 
 def is_actionable(
-    signal, *, reference_date=None, max_stale_days: int = 4, verification_state: str | None = None
+    signal,
+    *,
+    reference_date=None,
+    max_stale_days: int = 4,
+    verification_state: str | None = None,
+    execution_grade: bool | None = None,
 ) -> bool:
     return signal_state(
         signal,
         reference_date=reference_date,
         max_stale_days=max_stale_days,
         verification_state=verification_state,
+        execution_grade=execution_grade,
     )["actionable"]
